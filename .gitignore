@@ -26,6 +26,8 @@ dist/
 *.pdf
 *.csv
 *.json
+!/server.json
+!/context7.json
 *.jsonl
 *.log
 *.bak
@@ -44,7 +46,6 @@ private_example.py
 private_example
 CLAUDE.local.md
 
-uv.lock
 temp
 tmp
 

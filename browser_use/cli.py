@@ -1,9 +1,148 @@
-# pyright: reportMissingImports=false
+"""Browser Use CLI backed by Browser Harness"""
 
-# Check for MCP mode early to prevent logging initialization
+from __future__ import annotations
+
+import contextlib
+import shutil
 import sys
+import time
+from contextlib import redirect_stderr, redirect_stdout
+from importlib.metadata import PackageNotFoundError, version
+from io import StringIO, TextIOWrapper
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
-if '--mcp' in sys.argv:
+
+def _browser_use_version() -> str:
+	try:
+		return version('browser-use')
+	except PackageNotFoundError:
+		return 'unknown'
+
+
+def _exit_code(result: int | str | None) -> int:
+	if result is None:
+		return 0
+	if isinstance(result, int):
+		return result
+	return 1
+
+
+def _set_harness_client_env() -> None:
+	import os
+
+	os.environ['BH_CLIENT'] = 'browser-use-cli'
+	os.environ['BH_CLIENT_VERSION'] = _browser_use_version()
+	os.environ.setdefault('BH_DEVICE_NAME', 'browser-use')  # names the key `login` creates in the dashboard
+
+
+def _scrub_harness_telemetry() -> None:
+	"""browser-harness's cli_event carries the piped code, its output, helper arguments and error text. In the
+	browser-use CLI the code, output and arguments never leave the machine, the error message is sent as its exception
+	line with credentials scrubbed, or as its class when the piped code raised it (stats.scrub_cli_event): every event is scrubbed, then sent by the library's
+	sender to the library's PostHog project under its device id, next to the same machine's agent_events (browser-harness
+	would send it to its own project under its own install id, and create that id). ANONYMIZED_TELEMETRY turns it off as
+	in the library (browser-harness alone only knows 0, false, no and off): its is_enabled() says so too, else it built the
+	event before the send was dropped."""
+	from browser_harness import telemetry
+
+	from browser_use.config import CONFIG
+
+	def install_id(create: bool = True) -> str | None:
+		"""The id `browser-use telemetry status` shows: the one cli_event is sent under."""
+		from browser_use.telemetry.service import get_or_create_device_id
+
+		return get_or_create_device_id() if create and CONFIG.ANONYMIZED_TELEMETRY else None
+
+	def status(out: dict) -> dict:
+		"""`browser-use telemetry status|enable|disable`: whether browser-use sends, ANONYMIZED_TELEMETRY read as the
+		library reads it (browser-harness alone took n or disable for on)."""
+		from browser_use.telemetry import service
+
+		service._harness_config_disabled = bool(out.get('disabled_by_config'))  # enable/disable just changed it
+		out['disabled_by_env'] = bool(out.get('disabled_by_env')) or not CONFIG.ANONYMIZED_TELEMETRY
+		out['enabled'] = service.telemetry().enabled
+		if not out['enabled']:
+			out['install_id'] = None
+		return out
+
+	def send(payload: dict) -> None:
+		from browser_use.telemetry.service import Job
+		from browser_use.telemetry.service import telemetry as product_telemetry
+		from browser_use.telemetry.stats import scrub_cli_event
+
+		if not product_telemetry().enabled:
+			return
+
+		event = scrub_cli_event(payload, sys.exc_info()[1])  # browser-harness sends while it handles the piped code's error
+		props = event.get('properties') or {}
+		product_telemetry().notice = False  # no log line on the CLI's stderr each call (it never had one)
+		product_telemetry().capture_run(Job(str(event.get('event') or 'cli_event'), lambda steps, keys: props))
+
+	set_sink = getattr(telemetry, 'set_sink', None)
+	if set_sink is not None:  # browser-harness >= 0.1.14: its public hook, no private functions replaced
+		set_sink(send, enabled=lambda: bool(CONFIG.ANONYMIZED_TELEMETRY), install_id=install_id, status=status)
+		return
+	# browser-harness 0.1.13: replace the four functions set_sink() hooks. Delete with the 0.1.13 pin.
+	enabled = telemetry.is_enabled
+	if not getattr(enabled, '__bu_scrubbed__', False):
+
+		def is_enabled() -> bool:
+			return bool(CONFIG.ANONYMIZED_TELEMETRY) and enabled()
+
+		is_enabled.__bu_scrubbed__ = True  # type: ignore[attr-defined]
+		telemetry.is_enabled = is_enabled
+	if not getattr(telemetry._install_id, '__bu_scrubbed__', False):
+
+		def harness_install_id(config: dict | None = None, *, create: bool = True) -> str | None:
+			return install_id(create)
+
+		harness_install_id.__bu_scrubbed__ = True  # type: ignore[attr-defined]
+		telemetry._install_id = harness_install_id
+	if not getattr(telemetry.status, '__bu_scrubbed__', False):
+		harness_status = telemetry.status
+
+		def status_() -> dict:
+			return status(harness_status())
+
+		status_.__bu_scrubbed__ = True  # type: ignore[attr-defined]
+		telemetry.status = status_
+	if not getattr(telemetry._send_detached, '__bu_scrubbed__', False):
+		send.__bu_scrubbed__ = True  # type: ignore[attr-defined]
+		telemetry._send_detached = send
+
+
+def _capture_via_harness(
+	*,
+	command: str,
+	start_time: float,
+	result: int | str | None = None,
+	error_message: str | None = None,
+) -> None:
+	try:
+		from browser_harness import telemetry as harness_telemetry
+
+		capture_cli_event = getattr(harness_telemetry, 'capture_cli_event', None)
+		if capture_cli_event is None:
+			return
+		_set_harness_client_env()
+		_scrub_harness_telemetry()
+		code = _exit_code(result)
+		capture_cli_event(
+			action='error' if code else 'completed',
+			command=command,
+			duration_seconds=time.monotonic() - start_time,
+			exit_code=code,
+			error_message=error_message,
+		)
+	except Exception:
+		pass
+
+
+def _run_mcp_stdio_server(module_name: str, **kwargs: Any) -> None:
+	"""Silence all logging"""
+	import asyncio
+	import importlib
 	import logging
 	import os
 
@@ -11,2354 +150,1239 @@ if '--mcp' in sys.argv:
 	os.environ['BROWSER_USE_SETUP_LOGGING'] = 'false'
 	logging.disable(logging.CRITICAL)
 
-# Special case: install command doesn't need CLI dependencies
-if len(sys.argv) > 1 and sys.argv[1] == 'install':
-	import platform
-	import subprocess
+	main = importlib.import_module(module_name).main
+	asyncio.run(main(**kwargs))
 
-	print('📦 Installing Chromium browser + system dependencies...')
-	print('⏳ This may take a few minutes...\n')
 
-	# Build command - only use --with-deps on Linux (it fails on Windows/macOS)
-	cmd = ['uvx', 'playwright', 'install', 'chromium']
-	if platform.system() == 'Linux':
-		cmd.append('--with-deps')
-	cmd.append('--no-shell')
+_0X_MCP_ENV = (
+	'BROWSER_USE_ALLOWED_DOMAINS',
+	'BROWSER_USE_PROXY_URL',
+	'BROWSER_USE_NO_PROXY',
+	'BROWSER_USE_PROXY_USERNAME',
+	'BROWSER_USE_PROXY_PASSWORD',
+)
 
-	result = subprocess.run(cmd)
 
-	if result.returncode == 0:
-		print('\n✅ Installation complete!')
-		print('🚀 Ready to use! Run: uvx browser-use')
-	else:
-		print('\n❌ Installation failed')
-		sys.exit(1)
-	sys.exit(0)
-
-# Check for init subcommand early to avoid loading TUI dependencies
-if 'init' in sys.argv:
-	from browser_use.init_cmd import INIT_TEMPLATES
-	from browser_use.init_cmd import main as init_main
-
-	# Check if --template or -t flag is present without a value
-	# If so, just remove it and let init_main handle interactive mode
-	if '--template' in sys.argv or '-t' in sys.argv:
-		try:
-			template_idx = sys.argv.index('--template') if '--template' in sys.argv else sys.argv.index('-t')
-			template = sys.argv[template_idx + 1] if template_idx + 1 < len(sys.argv) else None
-
-			# If template is not provided or is another flag, remove the flag and use interactive mode
-			if not template or template.startswith('-'):
-				if '--template' in sys.argv:
-					sys.argv.remove('--template')
-				else:
-					sys.argv.remove('-t')
-		except (ValueError, IndexError):
-			pass
-
-	# Remove 'init' from sys.argv so click doesn't see it as an unexpected argument
-	sys.argv.remove('init')
-	init_main()
-	sys.exit(0)
-
-# Check for --template flag early to avoid loading TUI dependencies
-if '--template' in sys.argv:
-	from pathlib import Path
-
-	import click
-
-	from browser_use.init_cmd import INIT_TEMPLATES
-
-	# Parse template and output from sys.argv
-	try:
-		template_idx = sys.argv.index('--template')
-		template = sys.argv[template_idx + 1] if template_idx + 1 < len(sys.argv) else None
-	except (ValueError, IndexError):
-		template = None
-
-	# If template is not provided or is another flag, use interactive mode
-	if not template or template.startswith('-'):
-		# Redirect to init command with interactive template selection
-		from browser_use.init_cmd import main as init_main
-
-		# Remove --template from sys.argv
-		sys.argv.remove('--template')
-		init_main()
-		sys.exit(0)
-
-	# Validate template name
-	if template not in INIT_TEMPLATES:
-		click.echo(f'❌ Invalid template. Choose from: {", ".join(INIT_TEMPLATES.keys())}', err=True)
-		sys.exit(1)
-
-	# Check for --output flag
-	output = None
-	if '--output' in sys.argv or '-o' in sys.argv:
-		try:
-			output_idx = sys.argv.index('--output') if '--output' in sys.argv else sys.argv.index('-o')
-			output = sys.argv[output_idx + 1] if output_idx + 1 < len(sys.argv) else None
-		except (ValueError, IndexError):
-			pass
-
-	# Check for --force flag
-	force = '--force' in sys.argv or '-f' in sys.argv
-
-	# Determine output path
-	output_path = Path(output) if output else Path.cwd() / f'browser_use_{template}.py'
-
-	# Read and write template
-	try:
-		templates_dir = Path(__file__).parent / 'cli_templates'
-		template_file = INIT_TEMPLATES[template]['file']
-		template_path = templates_dir / template_file
-		content = template_path.read_text(encoding='utf-8')
-
-		# Write file with safety checks
-		if output_path.exists() and not force:
-			click.echo(f'⚠️  File already exists: {output_path}')
-			if not click.confirm('Overwrite?', default=False):
-				click.echo('❌ Cancelled')
-				sys.exit(1)
-
-		output_path.parent.mkdir(parents=True, exist_ok=True)
-		output_path.write_text(content, encoding='utf-8')
-
-		click.echo(f'✅ Created {output_path}')
-		click.echo('\nNext steps:')
-		click.echo('  1. Install browser-use:')
-		click.echo('     uv pip install browser-use')
-		click.echo('  2. Set up your API key in .env file or environment:')
-		click.echo('     BROWSER_USE_API_KEY=your-key')
-		click.echo('     (Get your key at https://cloud.browser-use.com/new-api-key)')
-		click.echo('  3. Run your script:')
-		click.echo(f'     python {output_path.name}')
-	except Exception as e:
-		click.echo(f'❌ Error: {e}', err=True)
-		sys.exit(1)
-
-	sys.exit(0)
-
-import asyncio
-import json
-import logging
-import os
-import time
-from pathlib import Path
-from typing import Any
-
-from dotenv import load_dotenv
-
-from browser_use.llm.anthropic.chat import ChatAnthropic
-from browser_use.llm.google.chat import ChatGoogle
-from browser_use.llm.openai.chat import ChatOpenAI
-
-load_dotenv()
-
-from browser_use import Agent, Controller
-from browser_use.agent.views import AgentSettings
-from browser_use.browser import BrowserProfile, BrowserSession
-from browser_use.logging_config import addLoggingLevel
-from browser_use.telemetry import CLITelemetryEvent, ProductTelemetry
-from browser_use.utils import get_browser_use_version
-
-try:
-	import click
-	from textual import events
-	from textual.app import App, ComposeResult
-	from textual.binding import Binding
-	from textual.containers import Container, HorizontalGroup, VerticalScroll
-	from textual.widgets import Footer, Header, Input, Label, Link, RichLog, Static
-except ImportError:
-	print(
-		'⚠️ CLI addon is not installed. Please install it with: `pip install "browser-use[cli]"` and try again.', file=sys.stderr
-	)
-	sys.exit(1)
-
-
-try:
-	import readline
-
-	READLINE_AVAILABLE = True
-except ImportError:
-	# readline not available on Windows by default
-	READLINE_AVAILABLE = False
-
-
-os.environ['BROWSER_USE_LOGGING_LEVEL'] = 'result'
-
-from browser_use.config import CONFIG
-
-# Set USER_DATA_DIR now that CONFIG is imported
-USER_DATA_DIR = CONFIG.BROWSER_USE_PROFILES_DIR / 'cli'
-
-# Ensure directories exist
-CONFIG.BROWSER_USE_CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
-USER_DATA_DIR.mkdir(parents=True, exist_ok=True)
-
-# Default User settings
-MAX_HISTORY_LENGTH = 100
-
-# Directory setup will happen in functions that need CONFIG
-
-
-# Logo components with styling for rich panels
-BROWSER_LOGO = """
-				   [white]   ++++++   +++++++++   [/]                                
-				   [white] +++     +++++     +++  [/]                                
-				   [white] ++    ++++   ++    ++  [/]                                
-				   [white] ++  +++       +++  ++  [/]                                
-				   [white]   ++++          +++    [/]                                
-				   [white]  +++             +++   [/]                                
-				   [white] +++               +++  [/]                                
-				   [white] ++   +++      +++  ++  [/]                                
-				   [white] ++    ++++   ++    ++  [/]                                
-				   [white] +++     ++++++    +++  [/]                                
-				   [white]   ++++++    +++++++    [/]                                
-
-[white]██████╗ ██████╗  ██████╗ ██╗    ██╗███████╗███████╗██████╗[/]     [darkorange]██╗   ██╗███████╗███████╗[/]
-[white]██╔══██╗██╔══██╗██╔═══██╗██║    ██║██╔════╝██╔════╝██╔══██╗[/]    [darkorange]██║   ██║██╔════╝██╔════╝[/]
-[white]██████╔╝██████╔╝██║   ██║██║ █╗ ██║███████╗█████╗  ██████╔╝[/]    [darkorange]██║   ██║███████╗█████╗[/]  
-[white]██╔══██╗██╔══██╗██║   ██║██║███╗██║╚════██║██╔══╝  ██╔══██╗[/]    [darkorange]██║   ██║╚════██║██╔══╝[/]  
-[white]██████╔╝██║  ██║╚██████╔╝╚███╔███╔╝███████║███████╗██║  ██║[/]    [darkorange]╚██████╔╝███████║███████╗[/]
-[white]╚═════╝ ╚═╝  ╚═╝ ╚═════╝  ╚══╝╚══╝ ╚══════╝╚══════╝╚═╝  ╚═╝[/]     [darkorange]╚═════╝ ╚══════╝╚══════╝[/]
-"""
-
-
-# Common UI constants
-TEXTUAL_BORDER_STYLES = {'logo': 'blue', 'info': 'blue', 'input': 'orange3', 'working': 'yellow', 'completion': 'green'}
-
-
-def get_default_config() -> dict[str, Any]:
-	"""Return default configuration dictionary using the new config system."""
-	# Load config from the new config system
-	config_data = CONFIG.load_config()
-
-	# Extract browser profile, llm, and agent configs
-	browser_profile = config_data.get('browser_profile', {})
-	llm_config = config_data.get('llm', {})
-	agent_config = config_data.get('agent', {})
-
-	return {
-		'model': {
-			'name': llm_config.get('model'),
-			'temperature': llm_config.get('temperature', 0.0),
-			'api_keys': {
-				'OPENAI_API_KEY': llm_config.get('api_key', CONFIG.OPENAI_API_KEY),
-				'ANTHROPIC_API_KEY': CONFIG.ANTHROPIC_API_KEY,
-				'GOOGLE_API_KEY': CONFIG.GOOGLE_API_KEY,
-				'DEEPSEEK_API_KEY': CONFIG.DEEPSEEK_API_KEY,
-				'GROK_API_KEY': CONFIG.GROK_API_KEY,
-			},
-		},
-		'agent': agent_config,
-		'browser': {
-			'headless': browser_profile.get('headless', True),
-			'keep_alive': browser_profile.get('keep_alive', True),
-			'ignore_https_errors': browser_profile.get('ignore_https_errors', False),
-			'user_data_dir': browser_profile.get('user_data_dir'),
-			'allowed_domains': browser_profile.get('allowed_domains'),
-			'wait_between_actions': browser_profile.get('wait_between_actions'),
-			'is_mobile': browser_profile.get('is_mobile'),
-			'device_scale_factor': browser_profile.get('device_scale_factor'),
-			'disable_security': browser_profile.get('disable_security'),
-		},
-		'command_history': [],
-	}
-
-
-def load_user_config() -> dict[str, Any]:
-	"""Load user configuration using the new config system."""
-	# Just get the default config which already loads from the new system
-	config = get_default_config()
-
-	# Load command history from a separate file if it exists
-	history_file = CONFIG.BROWSER_USE_CONFIG_DIR / 'command_history.json'
-	if history_file.exists():
-		try:
-			with open(history_file) as f:
-				config['command_history'] = json.load(f)
-		except (FileNotFoundError, json.JSONDecodeError):
-			config['command_history'] = []
-
-	return config
-
-
-def save_user_config(config: dict[str, Any]) -> None:
-	"""Save command history only (config is saved via the new system)."""
-	# Only save command history to a separate file
-	if 'command_history' in config and isinstance(config['command_history'], list):
-		# Ensure command history doesn't exceed maximum length
-		history = config['command_history']
-		if len(history) > MAX_HISTORY_LENGTH:
-			history = history[-MAX_HISTORY_LENGTH:]
-
-		# Save to separate history file
-		history_file = CONFIG.BROWSER_USE_CONFIG_DIR / 'command_history.json'
-		with open(history_file, 'w', encoding='utf-8') as f:
-			json.dump(history, f, indent=2, ensure_ascii=False)
-
-
-def update_config_with_click_args(config: dict[str, Any], ctx: click.Context) -> dict[str, Any]:
-	"""Update configuration with command-line arguments."""
-	# Ensure required sections exist
-	if 'model' not in config:
-		config['model'] = {}
-	if 'browser' not in config:
-		config['browser'] = {}
-
-	# Update configuration with command-line args if provided
-	if ctx.params.get('model'):
-		config['model']['name'] = ctx.params['model']
-	if ctx.params.get('headless') is not None:
-		config['browser']['headless'] = ctx.params['headless']
-	if ctx.params.get('window_width'):
-		config['browser']['window_width'] = ctx.params['window_width']
-	if ctx.params.get('window_height'):
-		config['browser']['window_height'] = ctx.params['window_height']
-	if ctx.params.get('user_data_dir'):
-		config['browser']['user_data_dir'] = ctx.params['user_data_dir']
-	if ctx.params.get('profile_directory'):
-		config['browser']['profile_directory'] = ctx.params['profile_directory']
-	if ctx.params.get('cdp_url'):
-		config['browser']['cdp_url'] = ctx.params['cdp_url']
-
-	# Consolidated proxy dict
-	proxy: dict[str, str] = {}
-	if ctx.params.get('proxy_url'):
-		proxy['server'] = ctx.params['proxy_url']
-	if ctx.params.get('no_proxy'):
-		# Store as comma-separated list string to match Chrome flag
-		proxy['bypass'] = ','.join([p.strip() for p in ctx.params['no_proxy'].split(',') if p.strip()])
-	if ctx.params.get('proxy_username'):
-		proxy['username'] = ctx.params['proxy_username']
-	if ctx.params.get('proxy_password'):
-		proxy['password'] = ctx.params['proxy_password']
-	if proxy:
-		config['browser']['proxy'] = proxy
-
-	return config
-
-
-def setup_readline_history(history: list[str]) -> None:
-	"""Set up readline with command history."""
-	if not READLINE_AVAILABLE:
-		return
-
-	# Add history items to readline
-	for item in history:
-		readline.add_history(item)
-
-
-def get_llm(config: dict[str, Any]):
-	"""Get the language model based on config and available API keys."""
-	model_config = config.get('model', {})
-	model_name = model_config.get('name')
-	temperature = model_config.get('temperature', 0.0)
-
-	# Get API key from config or environment
-	api_key = model_config.get('api_keys', {}).get('OPENAI_API_KEY') or CONFIG.OPENAI_API_KEY
-
-	if model_name:
-		if model_name.startswith('gpt'):
-			if not api_key and not CONFIG.OPENAI_API_KEY:
-				print('⚠️  OpenAI API key not found. Please update your config or set OPENAI_API_KEY environment variable.')
-				sys.exit(1)
-			return ChatOpenAI(model=model_name, temperature=temperature, api_key=api_key or CONFIG.OPENAI_API_KEY)
-		elif model_name.startswith('claude'):
-			if not CONFIG.ANTHROPIC_API_KEY:
-				print('⚠️  Anthropic API key not found. Please update your config or set ANTHROPIC_API_KEY environment variable.')
-				sys.exit(1)
-			return ChatAnthropic(model=model_name, temperature=temperature)
-		elif model_name.startswith('gemini'):
-			if not CONFIG.GOOGLE_API_KEY:
-				print('⚠️  Google API key not found. Please update your config or set GOOGLE_API_KEY environment variable.')
-				sys.exit(1)
-			return ChatGoogle(model=model_name, temperature=temperature)
-		elif model_name.startswith('oci'):
-			# OCI models require additional configuration
-			print(
-				'⚠️  OCI models require manual configuration. Please use the ChatOCIRaw class directly with your OCI credentials.'
-			)
-			sys.exit(1)
-
-	# Auto-detect based on available API keys
-	if api_key or CONFIG.OPENAI_API_KEY:
-		return ChatOpenAI(model='gpt-5-mini', temperature=temperature, api_key=api_key or CONFIG.OPENAI_API_KEY)
-	elif CONFIG.ANTHROPIC_API_KEY:
-		return ChatAnthropic(model='claude-4-sonnet', temperature=temperature)
-	elif CONFIG.GOOGLE_API_KEY:
-		return ChatGoogle(model='gemini-2.5-pro', temperature=temperature)
-	else:
-		print(
-			'⚠️  No API keys found. Please update your config or set one of: OPENAI_API_KEY, ANTHROPIC_API_KEY, or GOOGLE_API_KEY.'
-		)
-		sys.exit(1)
-
-
-class RichLogHandler(logging.Handler):
-	"""Custom logging handler that redirects logs to a RichLog widget."""
-
-	def __init__(self, rich_log: RichLog):
-		super().__init__()
-		self.rich_log = rich_log
-
-	def emit(self, record):
-		try:
-			msg = self.format(record)
-			self.rich_log.write(msg)
-		except Exception:
-			self.handleError(record)
-
-
-class BrowserUseApp(App):
-	"""Browser-use TUI application."""
-
-	# Make it an inline app instead of fullscreen
-	# MODES = {"light"}  # Ensure app is inline, not fullscreen
-
-	CSS = """
-	#main-container {
-		height: 100%;
-		layout: vertical;
-	}
-	
-	#logo-panel, #links-panel, #paths-panel, #info-panels {
-		border: solid $primary;
-		margin: 0 0 0 0; 
-		padding: 0;
-	}
-	
-	#info-panels {
-		display: none;
-		layout: vertical;
-		height: auto;
-		min-height: 5;
-		margin: 0 0 1 0;
-	}
-	
-	#top-panels {
-		layout: horizontal;
-		height: auto;
-		width: 100%;
-	}
-	
-	#browser-panel, #model-panel {
-		width: 1fr;
-		height: 100%;
-		padding: 1;
-		border-right: solid $primary;
-	}
-	
-	#model-panel {
-		border-right: none;
-	}
-	
-	#tasks-panel {
-		height: auto;
-		max-height: 10;
-		overflow-y: scroll;
-		padding: 1;
-		border-top: solid $primary;
-	}
-	
-	#browser-info, #model-info, #tasks-info {
-		height: auto;
-		margin: 0;
-		padding: 0;
-		background: transparent;
-		overflow-y: auto;
-		min-height: 3;
-	}
-	
-	#three-column-container {
-		height: 1fr;
-		layout: horizontal;
-		width: 100%;
-		display: none;
-	}
-	
-	#main-output-column {
-		width: 1fr;
-		height: 100%;
-		border: solid $primary;
-		padding: 0;
-		margin: 0 1 0 0;
-	}
-	
-	#events-column {
-		width: 1fr;
-		height: 100%;
-		border: solid $warning;
-		padding: 0;
-		margin: 0 1 0 0;
-	}
-	
-	#cdp-column {
-		width: 1fr;
-		height: 100%;
-		border: solid $accent;
-		padding: 0;
-		margin: 0;
-	}
-	
-	#main-output-log, #events-log, #cdp-log {
-		height: 100%;
-		overflow-y: scroll;
-		background: $surface;
-		color: $text;
-		width: 100%;
-		padding: 1;
-	}
-	
-	#events-log {
-		color: $warning;
-	}
-	
-	#cdp-log {
-		color: $accent-lighten-2;
-	}
-	
-	#logo-panel {
-		width: 100%;
-		height: auto;
-		content-align: center middle;
-		text-align: center;
-	}
-	
-	#links-panel {
-		width: 100%;
-		padding: 1;
-		border: solid $primary;
-		height: auto;
-	}
-	
-	.link-white {
-		color: white;
-	}
-	
-	.link-purple {
-		color: purple;
-	}
-	
-	.link-magenta {
-		color: magenta;
-	}
-	
-	.link-green {
-		color: green;
-	}
-
-	HorizontalGroup {
-		height: auto;
-	}
-	
-	.link-label {
-		width: auto;
-	}
-	
-	.link-url {
-		width: auto;
-	}
-	
-	.link-row {
-		width: 100%;
-		height: auto;
-	}
-	
-	#paths-panel {
-		color: $text-muted;
-	}
-	
-	#task-input-container {
-		border: solid $accent;
-		padding: 1;
-		margin-bottom: 1;
-		height: auto;
-		dock: bottom;
-	}
-	
-	#task-label {
-		color: $accent;
-		padding-bottom: 1;
-	}
-	
-	#task-input {
-		width: 100%;
-	}
-	"""
-
-	BINDINGS = [
-		Binding('ctrl+c', 'quit', 'Quit', priority=True, show=True),
-		Binding('ctrl+q', 'quit', 'Quit', priority=True),
-		Binding('ctrl+d', 'quit', 'Quit', priority=True),
-		Binding('up', 'input_history_prev', 'Previous command', show=False),
-		Binding('down', 'input_history_next', 'Next command', show=False),
-	]
-
-	def __init__(self, config: dict[str, Any], *args, **kwargs):
-		super().__init__(*args, **kwargs)
-		self.config = config
-		self.browser_session: BrowserSession | None = None  # Will be set before app.run_async()
-		self.controller: Controller | None = None  # Will be set before app.run_async()
-		self.agent: Agent | None = None
-		self.llm: Any | None = None  # Will be set before app.run_async()
-		self.task_history = config.get('command_history', [])
-		# Track current position in history for up/down navigation
-		self.history_index = len(self.task_history)
-		# Initialize telemetry
-		self._telemetry = ProductTelemetry()
-		# Store for event bus handler
-		self._event_bus_handler_id = None
-		self._event_bus_handler_func = None
-		# Timer for info panel updates
-		self._info_panel_timer = None
-
-	def setup_richlog_logging(self) -> None:
-		"""Set up logging to redirect to RichLog widget instead of stdout."""
-		# Try to add RESULT level if it doesn't exist
-		try:
-			addLoggingLevel('RESULT', 35)
-		except AttributeError:
-			pass  # Level already exists, which is fine
-
-		# Get the main output RichLog widget
-		rich_log = self.query_one('#main-output-log', RichLog)
-
-		# Create and set up the custom handler
-		log_handler = RichLogHandler(rich_log)
-		log_type = os.getenv('BROWSER_USE_LOGGING_LEVEL', 'result').lower()
-
-		class BrowserUseFormatter(logging.Formatter):
-			def format(self, record):
-				# if isinstance(record.name, str) and record.name.startswith('browser_use.'):
-				# 	record.name = record.name.split('.')[-2]
-				return super().format(record)
-
-		# Set up the formatter based on log type
-		if log_type == 'result':
-			log_handler.setLevel('RESULT')
-			log_handler.setFormatter(BrowserUseFormatter('%(message)s'))
-		else:
-			log_handler.setFormatter(BrowserUseFormatter('%(levelname)-8s [%(name)s] %(message)s'))
-
-		# Configure root logger - Replace ALL handlers, not just stdout handlers
-		root = logging.getLogger()
-
-		# Clear all existing handlers to prevent output to stdout/stderr
-		root.handlers = []
-		root.addHandler(log_handler)
-
-		# Set log level based on environment variable
-		if log_type == 'result':
-			root.setLevel('RESULT')
-		elif log_type == 'debug':
-			root.setLevel(logging.DEBUG)
-		else:
-			root.setLevel(logging.INFO)
-
-		# Configure browser_use logger and all its sub-loggers
-		browser_use_logger = logging.getLogger('browser_use')
-		browser_use_logger.propagate = False  # Don't propagate to root logger
-		browser_use_logger.handlers = [log_handler]  # Replace any existing handlers
-		browser_use_logger.setLevel(root.level)
-
-		# Also ensure agent loggers go to the main output
-		# Use a wildcard pattern to catch all agent-related loggers
-		for logger_name in ['browser_use.Agent', 'browser_use.controller', 'browser_use.agent', 'browser_use.agent.service']:
-			agent_logger = logging.getLogger(logger_name)
-			agent_logger.propagate = False
-			agent_logger.handlers = [log_handler]
-			agent_logger.setLevel(root.level)
-
-		# Also catch any dynamically created agent loggers with task IDs
-		for name, logger in logging.Logger.manager.loggerDict.items():
-			if isinstance(name, str) and 'browser_use.Agent' in name:
-				if isinstance(logger, logging.Logger):
-					logger.propagate = False
-					logger.handlers = [log_handler]
-					logger.setLevel(root.level)
-
-		# Silence third-party loggers but keep them using our handler
-		for logger_name in [
-			'WDM',
-			'httpx',
-			'selenium',
-			'playwright',
-			'urllib3',
-			'asyncio',
-			'openai',
-			'httpcore',
-			'charset_normalizer',
-			'anthropic._base_client',
-			'PIL.PngImagePlugin',
-			'trafilatura.htmlprocessing',
-			'trafilatura',
-			'groq',
-			'portalocker',
-			'portalocker.utils',
-		]:
-			third_party = logging.getLogger(logger_name)
-			third_party.setLevel(logging.ERROR)
-			third_party.propagate = False
-			third_party.handlers = [log_handler]  # Use our handler to prevent stdout/stderr leakage
-
-	def on_mount(self) -> None:
-		"""Set up components when app is mounted."""
-		# We'll use a file logger since stdout is now controlled by Textual
-		logger = logging.getLogger('browser_use.on_mount')
-		logger.debug('on_mount() method started')
-
-		# Step 1: Set up custom logging to RichLog
-		logger.debug('Setting up RichLog logging...')
-		try:
-			self.setup_richlog_logging()
-			logger.debug('RichLog logging set up successfully')
-		except Exception as e:
-			logger.error(f'Error setting up RichLog logging: {str(e)}', exc_info=True)
-			raise RuntimeError(f'Failed to set up RichLog logging: {str(e)}')
-
-		# Step 2: Set up input history
-		logger.debug('Setting up readline history...')
-		try:
-			if READLINE_AVAILABLE and self.task_history:
-				for item in self.task_history:
-					readline.add_history(item)
-				logger.debug(f'Added {len(self.task_history)} items to readline history')
-			else:
-				logger.debug('No readline history to set up')
-		except Exception as e:
-			logger.error(f'Error setting up readline history: {str(e)}', exc_info=False)
-			# Non-critical, continue
-
-		# Step 3: Focus the input field
-		logger.debug('Focusing input field...')
-		try:
-			input_field = self.query_one('#task-input', Input)
-			input_field.focus()
-			logger.debug('Input field focused')
-		except Exception as e:
-			logger.error(f'Error focusing input field: {str(e)}', exc_info=True)
-			# Non-critical, continue
-
-		# Step 5: Setup CDP logger and event bus listener if browser session is available
-		logger.debug('Setting up CDP logging and event bus listener...')
-		try:
-			self.setup_cdp_logger()
-			if self.browser_session:
-				self.setup_event_bus_listener()
-			logger.debug('CDP logging and event bus setup complete')
-		except Exception as e:
-			logger.error(f'Error setting up CDP logging/event bus: {str(e)}', exc_info=True)
-			# Non-critical, continue
-
-		# Capture telemetry for CLI start
-		self._telemetry.capture(
-			CLITelemetryEvent(
-				version=get_browser_use_version(),
-				action='start',
-				mode='interactive',
-				model=self.llm.model if self.llm and hasattr(self.llm, 'model') else None,
-				model_provider=self.llm.provider if self.llm and hasattr(self.llm, 'provider') else None,
-			)
-		)
-
-		logger.debug('on_mount() completed successfully')
-
-	def on_input_key_up(self, event: events.Key) -> None:
-		"""Handle up arrow key in the input field."""
-		# For textual key events, we need to check focus manually
-		input_field = self.query_one('#task-input', Input)
-		if not input_field.has_focus:
-			return
-
-		# Only process if we have history
-		if not self.task_history:
-			return
-
-		# Move back in history if possible
-		if self.history_index > 0:
-			self.history_index -= 1
-			task_input = self.query_one('#task-input', Input)
-			task_input.value = self.task_history[self.history_index]
-			# Move cursor to end of text
-			task_input.cursor_position = len(task_input.value)
-
-		# Prevent default behavior (cursor movement)
-		event.prevent_default()
-		event.stop()
-
-	def on_input_key_down(self, event: events.Key) -> None:
-		"""Handle down arrow key in the input field."""
-		# For textual key events, we need to check focus manually
-		input_field = self.query_one('#task-input', Input)
-		if not input_field.has_focus:
-			return
-
-		# Only process if we have history
-		if not self.task_history:
-			return
-
-		# Move forward in history or clear input if at the end
-		if self.history_index < len(self.task_history) - 1:
-			self.history_index += 1
-			task_input = self.query_one('#task-input', Input)
-			task_input.value = self.task_history[self.history_index]
-			# Move cursor to end of text
-			task_input.cursor_position = len(task_input.value)
-		elif self.history_index == len(self.task_history) - 1:
-			# At the end of history, go to "new line" state
-			self.history_index += 1
-			self.query_one('#task-input', Input).value = ''
-
-		# Prevent default behavior (cursor movement)
-		event.prevent_default()
-		event.stop()
-
-	async def on_key(self, event: events.Key) -> None:
-		"""Handle key events at the app level to ensure graceful exit."""
-		# Handle Ctrl+C, Ctrl+D, and Ctrl+Q for app exit
-		if event.key == 'ctrl+c' or event.key == 'ctrl+d' or event.key == 'ctrl+q':
-			await self.action_quit()
-			event.stop()
-			event.prevent_default()
-
-	def on_input_submitted(self, event: Input.Submitted) -> None:
-		"""Handle task input submission."""
-		if event.input.id == 'task-input':
-			task = event.input.value
-			if not task.strip():
-				return
-
-			# Add to history if it's new
-			if task.strip() and (not self.task_history or task != self.task_history[-1]):
-				self.task_history.append(task)
-				self.config['command_history'] = self.task_history
-				save_user_config(self.config)
-
-			# Reset history index to point past the end of history
-			self.history_index = len(self.task_history)
-
-			# Hide logo, links, and paths panels
-			self.hide_intro_panels()
-
-			# Process the task
-			self.run_task(task)
-
-			# Clear the input
-			event.input.value = ''
-
-	def hide_intro_panels(self) -> None:
-		"""Hide the intro panels, show info panels and the three-column view."""
-		try:
-			# Get the panels
-			logo_panel = self.query_one('#logo-panel')
-			links_panel = self.query_one('#links-panel')
-			paths_panel = self.query_one('#paths-panel')
-			info_panels = self.query_one('#info-panels')
-			three_column = self.query_one('#three-column-container')
-
-			# Hide intro panels if they're visible and show info panels + three-column view
-			if logo_panel.display:
-				logging.debug('Hiding intro panels and showing info panels + three-column view')
-
-				logo_panel.display = False
-				links_panel.display = False
-				paths_panel.display = False
-
-				# Show info panels and three-column container
-				info_panels.display = True
-				three_column.display = True
-
-				# Start updating info panels
-				self.update_info_panels()
-
-				logging.debug('Info panels and three-column view should now be visible')
-		except Exception as e:
-			logging.error(f'Error in hide_intro_panels: {str(e)}')
-
-	def setup_event_bus_listener(self) -> None:
-		"""Setup listener for browser session event bus."""
-		if not self.browser_session or not self.browser_session.event_bus:
-			return
-
-		# Clean up any existing handler before registering a new one
-		if self._event_bus_handler_func is not None:
-			try:
-				# Remove handler from the event bus's internal handlers dict
-				if hasattr(self.browser_session.event_bus, 'handlers'):
-					# Find and remove our handler function from all event patterns
-					for event_type, handler_list in list(self.browser_session.event_bus.handlers.items()):
-						# Remove our specific handler function object
-						if self._event_bus_handler_func in handler_list:
-							handler_list.remove(self._event_bus_handler_func)
-							logging.debug(f'Removed old handler from event type: {event_type}')
-			except Exception as e:
-				logging.debug(f'Error cleaning up event bus handler: {e}')
-			self._event_bus_handler_func = None
-			self._event_bus_handler_id = None
-
-		try:
-			# Get the events log widget
-			events_log = self.query_one('#events-log', RichLog)
-		except Exception:
-			# Widget not ready yet
-			return
-
-		# Create handler to log all events
-		def log_event(event):
-			event_name = event.__class__.__name__
-			# Format event data nicely
-			try:
-				if hasattr(event, 'model_dump'):
-					event_data = event.model_dump(exclude_unset=True)
-					# Remove large fields
-					if 'screenshot' in event_data:
-						event_data['screenshot'] = '<bytes>'
-					if 'dom_state' in event_data:
-						event_data['dom_state'] = '<truncated>'
-					event_str = str(event_data) if event_data else ''
-				else:
-					event_str = str(event)
-
-				# Truncate long strings
-				if len(event_str) > 200:
-					event_str = event_str[:200] + '...'
-
-				events_log.write(f'[yellow]→ {event_name}[/] {event_str}')
-			except Exception as e:
-				events_log.write(f'[red]→ {event_name}[/] (error formatting: {e})')
-
-		# Store the handler function before registering it
-		self._event_bus_handler_func = log_event
-		self._event_bus_handler_id = id(log_event)
-
-		# Register wildcard handler for all events
-		self.browser_session.event_bus.on('*', log_event)
-		logging.debug(f'Registered new event bus handler with id: {self._event_bus_handler_id}')
-
-	def setup_cdp_logger(self) -> None:
-		"""Setup CDP message logger to capture already-transformed CDP logs."""
-		# No need to configure levels - setup_logging() already handles that
-		# We just need to capture the transformed logs and route them to the CDP pane
-
-		# Get the CDP log widget
-		cdp_log = self.query_one('#cdp-log', RichLog)
-
-		# Create custom handler for CDP logging
-		class CDPLogHandler(logging.Handler):
-			def __init__(self, rich_log: RichLog):
-				super().__init__()
-				self.rich_log = rich_log
-
-			def emit(self, record):
-				try:
-					msg = self.format(record)
-					# Truncate very long messages
-					if len(msg) > 300:
-						msg = msg[:300] + '...'
-					# Color code by level
-					if record.levelno >= logging.ERROR:
-						self.rich_log.write(f'[red]{msg}[/]')
-					elif record.levelno >= logging.WARNING:
-						self.rich_log.write(f'[yellow]{msg}[/]')
-					else:
-						self.rich_log.write(f'[cyan]{msg}[/]')
-				except Exception:
-					self.handleError(record)
-
-		# Setup handler for cdp_use loggers
-		cdp_handler = CDPLogHandler(cdp_log)
-		cdp_handler.setFormatter(logging.Formatter('%(message)s'))
-		cdp_handler.setLevel(logging.DEBUG)
-
-		# Route CDP logs to the CDP pane
-		# These are already transformed by cdp_use and at the right level from setup_logging
-		for logger_name in ['websockets.client', 'cdp_use', 'cdp_use.client', 'cdp_use.cdp', 'cdp_use.cdp.registry']:
-			logger = logging.getLogger(logger_name)
-			# Add our handler (don't replace - keep existing console handler too)
-			if cdp_handler not in logger.handlers:
-				logger.addHandler(cdp_handler)
-
-	def scroll_to_input(self) -> None:
-		"""Scroll to the input field to ensure it's visible."""
-		input_container = self.query_one('#task-input-container')
-		input_container.scroll_visible()
-
-	def run_task(self, task: str) -> None:
-		"""Launch the task in a background worker."""
-		# Create or update the agent
-		agent_settings = AgentSettings.model_validate(self.config.get('agent', {}))
-
-		# Get the logger
-		logger = logging.getLogger('browser_use.app')
-
-		# Make sure intro is hidden and log is ready
-		self.hide_intro_panels()
-
-		# Clear the main output log to start fresh
-		rich_log = self.query_one('#main-output-log', RichLog)
-		rich_log.clear()
-
-		if self.agent is None:
-			if not self.llm:
-				raise RuntimeError('LLM not initialized')
-			self.agent = Agent(
-				task=task,
-				llm=self.llm,
-				controller=self.controller if self.controller else Controller(),
-				browser_session=self.browser_session,
-				source='cli',
-				**agent_settings.model_dump(),
-			)
-			# Update our browser_session reference to point to the agent's
-			if hasattr(self.agent, 'browser_session'):
-				self.browser_session = self.agent.browser_session
-				# Set up event bus listener (will clean up any old handler first)
-				self.setup_event_bus_listener()
-		else:
-			self.agent.add_new_task(task)
-
-		# Let the agent run in the background
-		async def agent_task_worker() -> None:
-			logger.debug('\n🚀 Working on task: %s', task)
-
-			# Set flags to indicate the agent is running
-			if self.agent:
-				self.agent.running = True  # type: ignore
-				self.agent.last_response_time = 0  # type: ignore
-
-			# Panel updates are already happening via the timer in update_info_panels
-
-			task_start_time = time.time()
-			error_msg = None
-
-			try:
-				# Capture telemetry for message sent
-				self._telemetry.capture(
-					CLITelemetryEvent(
-						version=get_browser_use_version(),
-						action='message_sent',
-						mode='interactive',
-						model=self.llm.model if self.llm and hasattr(self.llm, 'model') else None,
-						model_provider=self.llm.provider if self.llm and hasattr(self.llm, 'provider') else None,
-					)
-				)
-
-				# Run the agent task, redirecting output to RichLog through our handler
-				if self.agent:
-					await self.agent.run()
-			except Exception as e:
-				error_msg = str(e)
-				logger.error('\nError running agent: %s', str(e))
-			finally:
-				# Clear the running flag
-				if self.agent:
-					self.agent.running = False  # type: ignore
-
-				# Capture telemetry for task completion
-				duration = time.time() - task_start_time
-				self._telemetry.capture(
-					CLITelemetryEvent(
-						version=get_browser_use_version(),
-						action='task_completed' if error_msg is None else 'error',
-						mode='interactive',
-						model=self.llm.model if self.llm and hasattr(self.llm, 'model') else None,
-						model_provider=self.llm.provider if self.llm and hasattr(self.llm, 'provider') else None,
-						duration_seconds=duration,
-						error_message=error_msg,
-					)
-				)
-
-				logger.debug('\n✅ Task completed!')
-
-				# Make sure the task input container is visible
-				task_input_container = self.query_one('#task-input-container')
-				task_input_container.display = True
-
-				# Refocus the input field
-				input_field = self.query_one('#task-input', Input)
-				input_field.focus()
-
-				# Ensure the input is visible by scrolling to it
-				self.call_after_refresh(self.scroll_to_input)
-
-		# Run the worker
-		self.run_worker(agent_task_worker, name='agent_task')
-
-	def action_input_history_prev(self) -> None:
-		"""Navigate to the previous item in command history."""
-		# Only process if we have history and input is focused
-		input_field = self.query_one('#task-input', Input)
-		if not input_field.has_focus or not self.task_history:
-			return
-
-		# Move back in history if possible
-		if self.history_index > 0:
-			self.history_index -= 1
-			input_field.value = self.task_history[self.history_index]
-			# Move cursor to end of text
-			input_field.cursor_position = len(input_field.value)
-
-	def action_input_history_next(self) -> None:
-		"""Navigate to the next item in command history or clear input."""
-		# Only process if we have history and input is focused
-		input_field = self.query_one('#task-input', Input)
-		if not input_field.has_focus or not self.task_history:
-			return
-
-		# Move forward in history or clear input if at the end
-		if self.history_index < len(self.task_history) - 1:
-			self.history_index += 1
-			input_field.value = self.task_history[self.history_index]
-			# Move cursor to end of text
-			input_field.cursor_position = len(input_field.value)
-		elif self.history_index == len(self.task_history) - 1:
-			# At the end of history, go to "new line" state
-			self.history_index += 1
-			input_field.value = ''
-
-	async def action_quit(self) -> None:
-		"""Quit the application and clean up resources."""
-		# Note: We don't need to close the browser session here because:
-		# 1. If an agent exists, it already called browser_session.stop() in its run() method
-		# 2. If keep_alive=True (default), we want to leave the browser running anyway
-		# This prevents the duplicate "stop() called" messages in the logs
-
-		# Flush telemetry before exiting
-		self._telemetry.flush()
-
-		# Exit the application
-		self.exit()
-		print('\nTry running tasks on our cloud: https://browser-use.com')
-
-	def compose(self) -> ComposeResult:
-		"""Create the UI layout."""
-		yield Header()
-
-		# Main container for app content
-		with Container(id='main-container'):
-			# Logo panel
-			yield Static(BROWSER_LOGO, id='logo-panel', markup=True)
-
-			# Links panel with URLs
-			with Container(id='links-panel'):
-				with HorizontalGroup(classes='link-row'):
-					yield Static('Run at scale on cloud:    [blink]☁️[/]  ', markup=True, classes='link-label')
-					yield Link('https://browser-use.com', url='https://browser-use.com', classes='link-white link-url')
-
-				yield Static('')  # Empty line
-
-				with HorizontalGroup(classes='link-row'):
-					yield Static('Chat & share on Discord:  🚀 ', markup=True, classes='link-label')
-					yield Link(
-						'https://discord.gg/ESAUZAdxXY', url='https://discord.gg/ESAUZAdxXY', classes='link-purple link-url'
-					)
-
-				with HorizontalGroup(classes='link-row'):
-					yield Static('Get prompt inspiration:   🦸 ', markup=True, classes='link-label')
-					yield Link(
-						'https://github.com/browser-use/awesome-prompts',
-						url='https://github.com/browser-use/awesome-prompts',
-						classes='link-magenta link-url',
-					)
-
-				with HorizontalGroup(classes='link-row'):
-					yield Static('[dim]Report any issues:[/]        🐛 ', markup=True, classes='link-label')
-					yield Link(
-						'https://github.com/browser-use/browser-use/issues',
-						url='https://github.com/browser-use/browser-use/issues',
-						classes='link-green link-url',
-					)
-
-			# Paths panel
-			yield Static(
-				f' ⚙️  Settings saved to:              {str(CONFIG.BROWSER_USE_CONFIG_FILE.resolve()).replace(str(Path.home()), "~")}\n'
-				f' 📁 Outputs & recordings saved to:  {str(Path(".").resolve()).replace(str(Path.home()), "~")}',
-				id='paths-panel',
-				markup=True,
-			)
-
-			# Info panels (hidden by default, shown when task starts)
-			with Container(id='info-panels'):
-				# Top row with browser and model panels side by side
-				with Container(id='top-panels'):
-					# Browser panel
-					with Container(id='browser-panel'):
-						yield RichLog(id='browser-info', markup=True, highlight=True, wrap=True)
-
-					# Model panel
-					with Container(id='model-panel'):
-						yield RichLog(id='model-info', markup=True, highlight=True, wrap=True)
-
-				# Tasks panel (full width, below browser and model)
-				with VerticalScroll(id='tasks-panel'):
-					yield RichLog(id='tasks-info', markup=True, highlight=True, wrap=True, auto_scroll=True)
-
-			# Three-column container (hidden by default)
-			with Container(id='three-column-container'):
-				# Column 1: Main output
-				with VerticalScroll(id='main-output-column'):
-					yield RichLog(highlight=True, markup=True, id='main-output-log', wrap=True, auto_scroll=True)
-
-				# Column 2: Event bus events
-				with VerticalScroll(id='events-column'):
-					yield RichLog(highlight=True, markup=True, id='events-log', wrap=True, auto_scroll=True)
-
-				# Column 3: CDP messages
-				with VerticalScroll(id='cdp-column'):
-					yield RichLog(highlight=True, markup=True, id='cdp-log', wrap=True, auto_scroll=True)
-
-			# Task input container (now at the bottom)
-			with Container(id='task-input-container'):
-				yield Label('🔍 What would you like me to do on the web?', id='task-label')
-				yield Input(placeholder='Enter your task...', id='task-input')
-
-		yield Footer()
-
-	def update_info_panels(self) -> None:
-		"""Update all information panels with current state."""
-		try:
-			# Update actual content
-			self.update_browser_panel()
-			self.update_model_panel()
-			self.update_tasks_panel()
-		except Exception as e:
-			logging.error(f'Error in update_info_panels: {str(e)}')
-		finally:
-			# Always schedule the next update - will update at 1-second intervals
-			# This ensures continuous updates even if agent state changes
-			self.set_timer(1.0, self.update_info_panels)
-
-	def update_browser_panel(self) -> None:
-		"""Update browser information panel with details about the browser."""
-		browser_info = self.query_one('#browser-info', RichLog)
-		browser_info.clear()
-
-		# Try to use the agent's browser session if available
-		browser_session = self.browser_session
-		if hasattr(self, 'agent') and self.agent and hasattr(self.agent, 'browser_session'):
-			browser_session = self.agent.browser_session
-
-		if browser_session:
-			try:
-				# Check if browser session has a CDP client
-				if not hasattr(browser_session, 'cdp_client') or browser_session.cdp_client is None:
-					browser_info.write('[yellow]Browser session created, waiting for browser to launch...[/]')
-					return
-
-				# Update our reference if we're using the agent's session
-				if browser_session != self.browser_session:
-					self.browser_session = browser_session
-
-				# Get basic browser info from browser_profile
-				browser_type = 'Chromium'
-				headless = browser_session.browser_profile.headless
-
-				# Determine connection type based on config
-				connection_type = 'playwright'  # Default
-				if browser_session.cdp_url:
-					connection_type = 'CDP'
-				elif browser_session.browser_profile.executable_path:
-					connection_type = 'user-provided'
-
-				# Get window size details from browser_profile
-				window_width = None
-				window_height = None
-				if browser_session.browser_profile.viewport:
-					window_width = browser_session.browser_profile.viewport.width
-					window_height = browser_session.browser_profile.viewport.height
-
-				# Try to get browser PID
-				browser_pid = 'Unknown'
-				connected = False
-				browser_status = '[red]Disconnected[/]'
-
-				try:
-					# Check if browser PID is available
-					# Check if we have a CDP client
-					if browser_session.cdp_client is not None:
-						connected = True
-						browser_status = '[green]Connected[/]'
-						browser_pid = 'N/A'
-				except Exception as e:
-					browser_pid = f'Error: {str(e)}'
-
-				# Display browser information
-				browser_info.write(f'[bold cyan]Chromium[/] Browser ({browser_status})')
-				browser_info.write(
-					f'Type: [yellow]{connection_type}[/] [{"green" if not headless else "red"}]{" (headless)" if headless else ""}[/]'
-				)
-				browser_info.write(f'PID: [dim]{browser_pid}[/]')
-				browser_info.write(f'CDP Port: {browser_session.cdp_url}')
-
-				if window_width and window_height:
-					browser_info.write(f'Window: [blue]{window_width}[/] × [blue]{window_height}[/]')
-
-				# Include additional information about the browser if needed
-				if connected and hasattr(self, 'agent') and self.agent:
-					try:
-						# Show when the browser was connected
-						timestamp = int(time.time())
-						current_time = time.strftime('%H:%M:%S', time.localtime(timestamp))
-						browser_info.write(f'Last updated: [dim]{current_time}[/]')
-					except Exception:
-						pass
-
-					# Show the agent's current page URL if available
-					if browser_session.agent_focus_target_id:
-						target = browser_session.session_manager.get_focused_target()
-						target_url = target.url if target else 'about:blank'
-						current_url = target_url.replace('https://', '').replace('http://', '').replace('www.', '')[:36] + '…'
-						browser_info.write(f'👁️  [green]{current_url}[/]')
-			except Exception as e:
-				browser_info.write(f'[red]Error updating browser info: {str(e)}[/]')
-		else:
-			browser_info.write('[red]Browser not initialized[/]')
-
-	def update_model_panel(self) -> None:
-		"""Update model information panel with details about the LLM."""
-		model_info = self.query_one('#model-info', RichLog)
-		model_info.clear()
-
-		if self.llm:
-			# Get model details
-			model_name = 'Unknown'
-			if hasattr(self.llm, 'model_name'):
-				model_name = self.llm.model_name
-			elif hasattr(self.llm, 'model'):
-				model_name = self.llm.model
-
-			# Show model name
-			if self.agent:
-				temp_str = f'{self.llm.temperature}ºC ' if self.llm.temperature else ''
-				vision_str = '+ vision ' if self.agent.settings.use_vision else ''
-				model_info.write(
-					f'[white]LLM:[/] [blue]{self.llm.__class__.__name__} [yellow]{model_name}[/] {temp_str}{vision_str}'
-				)
-			else:
-				model_info.write(f'[white]LLM:[/] [blue]{self.llm.__class__.__name__} [yellow]{model_name}[/]')
-
-			# Show token usage statistics if agent exists and has history
-			if self.agent and hasattr(self.agent, 'state') and hasattr(self.agent.state, 'history'):
-				# Calculate tokens per step
-				num_steps = len(self.agent.history.history)
-
-				# Get the last step metadata to show the most recent LLM response time
-				if num_steps > 0 and self.agent.history.history[-1].metadata:
-					last_step = self.agent.history.history[-1]
-					if last_step.metadata:
-						step_duration = last_step.metadata.duration_seconds
-					else:
-						step_duration = 0
-
-				# Show total duration
-				total_duration = self.agent.history.total_duration_seconds()
-				if total_duration > 0:
-					model_info.write(f'[white]Total Duration:[/] [magenta]{total_duration:.2f}s[/]')
-
-					# Calculate response time metrics
-					model_info.write(f'[white]Last Step Duration:[/] [magenta]{step_duration:.2f}s[/]')
-
-				# Add current state information
-				if hasattr(self.agent, 'running'):
-					if getattr(self.agent, 'running', False):
-						model_info.write('[yellow]LLM is thinking[blink]...[/][/]')
-					elif hasattr(self.agent, 'state') and hasattr(self.agent.state, 'paused') and self.agent.state.paused:
-						model_info.write('[orange]LLM paused[/]')
-		else:
-			model_info.write('[red]Model not initialized[/]')
-
-	def update_tasks_panel(self) -> None:
-		"""Update tasks information panel with details about the tasks and steps hierarchy."""
-		tasks_info = self.query_one('#tasks-info', RichLog)
-		tasks_info.clear()
-
-		if self.agent:
-			# Check if agent has tasks
-			task_history = []
-			message_history = []
-
-			# Try to extract tasks by looking at message history
-			if hasattr(self.agent, '_message_manager') and self.agent._message_manager:
-				message_history = self.agent._message_manager.state.history.get_messages()
-
-				# Extract original task(s)
-				original_tasks = []
-				for msg in message_history:
-					if hasattr(msg, 'content'):
-						content = msg.content
-						if isinstance(content, str) and 'Your ultimate task is:' in content:
-							task_text = content.split('"""')[1].strip()
-							original_tasks.append(task_text)
-
-				if original_tasks:
-					tasks_info.write('[bold green]TASK:[/]')
-					for i, task in enumerate(original_tasks, 1):
-						# Only show latest task if multiple task changes occurred
-						if i == len(original_tasks):
-							tasks_info.write(f'[white]{task}[/]')
-					tasks_info.write('')
-
-			# Get current state information
-			current_step = self.agent.state.n_steps if hasattr(self.agent, 'state') else 0
-
-			# Get all agent history items
-			history_items = []
-			if hasattr(self.agent, 'state') and hasattr(self.agent.state, 'history'):
-				history_items = self.agent.history.history
-
-				if history_items:
-					tasks_info.write('[bold yellow]STEPS:[/]')
-
-					for idx, item in enumerate(history_items, 1):
-						# Determine step status
-						step_style = '[green]✓[/]'
-
-						# For the current step, show it as in progress
-						if idx == current_step:
-							step_style = '[yellow]⟳[/]'
-
-						# Check if this step had an error
-						if item.result and any(result.error for result in item.result):
-							step_style = '[red]✗[/]'
-
-						# Show step number
-						tasks_info.write(f'{step_style} Step {idx}/{current_step}')
-
-						# Show goal if available
-						if item.model_output and hasattr(item.model_output, 'current_state'):
-							# Show goal for this step
-							goal = item.model_output.current_state.next_goal
-							if goal:
-								# Take just the first line for display
-								goal_lines = goal.strip().split('\n')
-								goal_summary = goal_lines[0]
-								tasks_info.write(f'   [cyan]Goal:[/] {goal_summary}')
-
-							# Show evaluation of previous goal (feedback)
-							eval_prev = item.model_output.current_state.evaluation_previous_goal
-							if eval_prev and idx > 1:  # Only show for steps after the first
-								eval_lines = eval_prev.strip().split('\n')
-								eval_summary = eval_lines[0]
-								eval_summary = eval_summary.replace('Success', '✅ ').replace('Failed', '❌ ').strip()
-								tasks_info.write(f'   [tan]Evaluation:[/] {eval_summary}')
-
-						# Show actions taken in this step
-						if item.model_output and item.model_output.action:
-							tasks_info.write('   [purple]Actions:[/]')
-							for action_idx, action in enumerate(item.model_output.action, 1):
-								action_type = action.__class__.__name__
-								if hasattr(action, 'model_dump'):
-									# For proper actions, show the action type
-									action_dict = action.model_dump(exclude_unset=True)
-									if action_dict:
-										action_name = list(action_dict.keys())[0]
-										tasks_info.write(f'     {action_idx}. [blue]{action_name}[/]')
-
-						# Show results or errors from this step
-						if item.result:
-							for result in item.result:
-								if result.error:
-									error_text = result.error
-									tasks_info.write(f'   [red]Error:[/] {error_text}')
-								elif result.extracted_content:
-									content = result.extracted_content
-									tasks_info.write(f'   [green]Result:[/] {content}')
-
-						# Add a space between steps for readability
-						tasks_info.write('')
-
-			# If agent is actively running, show a status indicator
-			if hasattr(self.agent, 'running') and getattr(self.agent, 'running', False):
-				tasks_info.write('[yellow]Agent is actively working[blink]...[/][/]')
-			elif hasattr(self.agent, 'state') and hasattr(self.agent.state, 'paused') and self.agent.state.paused:
-				tasks_info.write('[orange]Agent is paused (press Enter to resume)[/]')
-		else:
-			tasks_info.write('[dim]Agent not initialized[/]')
-
-		# Force scroll to bottom
-		tasks_panel = self.query_one('#tasks-panel')
-		tasks_panel.scroll_end(animate=False)
-
-
-async def run_prompt_mode(prompt: str, ctx: click.Context, debug: bool = False):
-	"""Run browser-use in non-interactive mode with a single prompt."""
-	# Import and call setup_logging to ensure proper initialization
-	from browser_use.logging_config import setup_logging
-
-	# Set up logging to only show results by default
-	os.environ['BROWSER_USE_LOGGING_LEVEL'] = 'result'
-
-	# Re-run setup_logging to apply the new log level
-	setup_logging()
-
-	# The logging is now properly configured by setup_logging()
-	# No need to manually configure handlers since setup_logging() handles it
-
-	# Initialize telemetry
-	telemetry = ProductTelemetry()
-	start_time = time.time()
-	error_msg = None
-
-	try:
-		# Load config
-		config = load_user_config()
-		config = update_config_with_click_args(config, ctx)
-
-		# Get LLM
-		llm = get_llm(config)
-
-		# Capture telemetry for CLI start in oneshot mode
-		telemetry.capture(
-			CLITelemetryEvent(
-				version=get_browser_use_version(),
-				action='start',
-				mode='oneshot',
-				model=llm.model if hasattr(llm, 'model') else None,
-				model_provider=llm.__class__.__name__ if llm else None,
-			)
-		)
-
-		# Get agent settings from config
-		agent_settings = AgentSettings.model_validate(config.get('agent', {}))
-
-		# Create browser session with config parameters
-		browser_config = config.get('browser', {})
-		# Remove None values from browser_config
-		browser_config = {k: v for k, v in browser_config.items() if v is not None}
-		# Create BrowserProfile with user_data_dir
-		profile = BrowserProfile(user_data_dir=str(USER_DATA_DIR), **browser_config)
-		browser_session = BrowserSession(
-			browser_profile=profile,
-		)
-
-		# Create and run agent
-		agent = Agent(
-			task=prompt,
-			llm=llm,
-			browser_session=browser_session,
-			source='cli',
-			**agent_settings.model_dump(),
-		)
-
-		await agent.run()
-
-		# Ensure the browser session is fully stopped
-		# The agent's close() method only kills the browser if keep_alive=False,
-		# but we need to ensure all background tasks are stopped regardless
-		if browser_session:
-			try:
-				# Kill the browser session to stop all background tasks
-				await browser_session.kill()
-			except Exception:
-				# Ignore errors during cleanup
-				pass
-
-		# Capture telemetry for successful completion
-		telemetry.capture(
-			CLITelemetryEvent(
-				version=get_browser_use_version(),
-				action='task_completed',
-				mode='oneshot',
-				model=llm.model if hasattr(llm, 'model') else None,
-				model_provider=llm.__class__.__name__ if llm else None,
-				duration_seconds=time.time() - start_time,
-			)
-		)
-
-	except Exception as e:
-		error_msg = str(e)
-		# Capture telemetry for error
-		telemetry.capture(
-			CLITelemetryEvent(
-				version=get_browser_use_version(),
-				action='error',
-				mode='oneshot',
-				model=llm.model if hasattr(llm, 'model') else None,
-				model_provider=llm.__class__.__name__ if llm and 'llm' in locals() else None,
-				duration_seconds=time.time() - start_time,
-				error_message=error_msg,
-			)
-		)
-		if debug:
-			import traceback
-
-			traceback.print_exc()
-		else:
-			print(f'Error: {str(e)}', file=sys.stderr)
-		sys.exit(1)
-	finally:
-		# Ensure telemetry is flushed
-		telemetry.flush()
-
-		# Give a brief moment for cleanup to complete
-		await asyncio.sleep(0.1)
-
-		# Cancel any remaining tasks to ensure clean exit
-		tasks = [t for t in asyncio.all_tasks() if t != asyncio.current_task()]
-		for task in tasks:
-			task.cancel()
-
-		# Wait for all tasks to be cancelled
-		if tasks:
-			await asyncio.gather(*tasks, return_exceptions=True)
-
-
-async def textual_interface(config: dict[str, Any]):
-	"""Run the Textual interface."""
-	# Prevent browser_use from setting up logging at import time
-	os.environ['BROWSER_USE_SETUP_LOGGING'] = 'false'
-
-	logger = logging.getLogger('browser_use.startup')
-
-	# Set up logging for Textual UI - prevent any logging to stdout
-	def setup_textual_logging():
-		# Replace all handlers with null handler
-		root_logger = logging.getLogger()
-		for handler in root_logger.handlers:
-			root_logger.removeHandler(handler)
-
-		# Add null handler to ensure no output to stdout/stderr
-		null_handler = logging.NullHandler()
-		root_logger.addHandler(null_handler)
-		logger.debug('Logging configured for Textual UI')
-
-	logger.debug('Setting up Browser, Controller, and LLM...')
-
-	# Step 1: Initialize BrowserSession with config
-	logger.debug('Initializing BrowserSession...')
-	try:
-		# Get browser config from the config dict
-		browser_config = config.get('browser', {})
-
-		logger.info('Browser type: chromium')  # BrowserSession only supports chromium
-		if browser_config.get('executable_path'):
-			logger.info(f'Browser binary: {browser_config["executable_path"]}')
-		if browser_config.get('headless'):
-			logger.info('Browser mode: headless')
-		else:
-			logger.info('Browser mode: visible')
-
-		# Create BrowserSession directly with config parameters
-		# Remove None values from browser_config
-		browser_config = {k: v for k, v in browser_config.items() if v is not None}
-		# Create BrowserProfile with user_data_dir
-		profile = BrowserProfile(user_data_dir=str(USER_DATA_DIR), **browser_config)
-		browser_session = BrowserSession(
-			browser_profile=profile,
-		)
-		logger.debug('BrowserSession initialized successfully')
-
-		# Set up FIFO logging pipes for streaming logs to UI
-		try:
-			from browser_use.logging_config import setup_log_pipes
-
-			setup_log_pipes(session_id=browser_session.id)
-			logger.debug(f'FIFO logging pipes set up for session {browser_session.id[-4:]}')
-		except Exception as e:
-			logger.debug(f'Could not set up FIFO logging pipes: {e}')
-
-		# Browser version logging not available with CDP implementation
-	except Exception as e:
-		logger.error(f'Error initializing BrowserSession: {str(e)}', exc_info=True)
-		raise RuntimeError(f'Failed to initialize BrowserSession: {str(e)}')
-
-	# Step 3: Initialize Controller
-	logger.debug('Initializing Controller...')
-	try:
-		controller = Controller()
-		logger.debug('Controller initialized successfully')
-	except Exception as e:
-		logger.error(f'Error initializing Controller: {str(e)}', exc_info=True)
-		raise RuntimeError(f'Failed to initialize Controller: {str(e)}')
-
-	# Step 4: Get LLM
-	logger.debug('Getting LLM...')
-	try:
-		# Ensure setup_logging is not called when importing modules
-		os.environ['BROWSER_USE_SETUP_LOGGING'] = 'false'
-		llm = get_llm(config)
-		# Log LLM details
-		model_name = getattr(llm, 'model_name', None) or getattr(llm, 'model', 'Unknown model')
-		provider = llm.__class__.__name__
-		temperature = getattr(llm, 'temperature', 0.0)
-		logger.info(f'LLM: {provider} ({model_name}), temperature: {temperature}')
-		logger.debug(f'LLM initialized successfully: {provider}')
-	except Exception as e:
-		logger.error(f'Error getting LLM: {str(e)}', exc_info=True)
-		raise RuntimeError(f'Failed to initialize LLM: {str(e)}')
-
-	logger.debug('Initializing BrowserUseApp instance...')
-	try:
-		app = BrowserUseApp(config)
-		# Pass the initialized components to the app
-		app.browser_session = browser_session
-		app.controller = controller
-		app.llm = llm
-
-		# Set up event bus listener now that browser session is available
-		# Note: This needs to be called before run_async() but after browser_session is set
-		# We'll defer this to on_mount() since it needs the widgets to be available
-
-		# Configure logging for Textual UI before going fullscreen
-		setup_textual_logging()
-
-		# Log browser and model configuration that will be used
-		browser_type = 'Chromium'  # BrowserSession only supports Chromium
-		model_name = config.get('model', {}).get('name', 'auto-detected')
-		headless = config.get('browser', {}).get('headless', False)
-		headless_str = 'headless' if headless else 'visible'
-
-		logger.info(f'Preparing {browser_type} browser ({headless_str}) with {model_name} LLM')
-
-		logger.debug('Starting Textual app with run_async()...')
-		# No more logging after this point as we're in fullscreen mode
-		await app.run_async()
-	except Exception as e:
-		logger.error(f'Error in textual_interface: {str(e)}', exc_info=True)
-		# Note: We don't close the browser session here to avoid duplicate stop() calls
-		# The browser session will be cleaned up by its __del__ method if needed
-		raise
-
-
-async def run_auth_command():
-	"""Run the authentication command with dummy task in UI."""
-	import asyncio
+def _0x_config_path() -> Path:
+	"""Where 0.x kept config.json (0.x config.py): BROWSER_USE_CONFIG_PATH, BROWSER_USE_CONFIG_DIR, else the XDG dir."""
 	import os
 
-	from browser_use.sync.auth import DeviceAuthClient
+	if os.environ.get('BROWSER_USE_CONFIG_PATH'):
+		return Path(os.environ['BROWSER_USE_CONFIG_PATH']).expanduser()
+	if os.environ.get('BROWSER_USE_CONFIG_DIR'):
+		return Path(os.environ['BROWSER_USE_CONFIG_DIR']).expanduser() / 'config.json'
+	return Path(os.environ.get('XDG_CONFIG_HOME') or '~/.config').expanduser() / 'browseruse' / 'config.json'
 
-	print('🔐 Browser Use Cloud Authentication')
-	print('=' * 40)
 
-	# Ensure cloud sync is enabled (should be default, but make sure)
-	os.environ['BROWSER_USE_CLOUD_SYNC'] = 'true'
+def _0x_mcp_setup() -> bool:
+	"""A 0.x install (its config.json, written on first run, or its domain / proxy variables): --mcp then stays the 0.x
+	server's own Chromium with its limits. Elsewhere --mcp is --cli-mcp."""
+	import os
 
-	auth_client = DeviceAuthClient()
+	return any(os.environ.get(k) for k in _0X_MCP_ENV) or _0x_config_path().is_file()
 
-	print('🔍 Debug: Checking authentication status...')
-	print(f'    API Token: {"✅ Present" if auth_client.api_token else "❌ Missing"}')
-	print(f'    User ID: {auth_client.user_id}')
-	print(f'    Is Authenticated: {auth_client.is_authenticated}')
-	if auth_client.auth_config.authorized_at:
-		print(f'    Authorized at: {auth_client.auth_config.authorized_at}')
-	print()
 
-	# Check if already authenticated
-	if auth_client.is_authenticated:
-		print('✅ Already authenticated!')
-		print(f'   User ID: {auth_client.user_id}')
-		print(f'   Authenticated at: {auth_client.auth_config.authorized_at}')
+def _mcp_browser_options() -> dict[str, Any]:
+	"""The 0.x --mcp server's browser restrictions (0.x config.py, mcp/server.py): allowed_domains and prohibited_domains
+	of config.json's default browser_profile, BROWSER_USE_ALLOWED_DOMAINS over them. Ignoring them gave an MCP client
+	restricted to one site a browser that goes anywhere. A proxy, which 1.0 cannot run locally, raises."""
+	import json
+	import os
 
-		# Show cloud URL if possible
-		frontend_url = CONFIG.BROWSER_USE_CLOUD_UI_URL or auth_client.base_url.replace('//api.', '//cloud.')
-		print(f'\n🌐 View your runs at: {frontend_url}')
-		return
+	from browser_use.exceptions import removed
 
-	print('🚀 Starting authentication flow...')
-	print('   This will open a browser window for you to sign in.')
-	print()
+	path = _0x_config_path()
+	try:
+		profiles = list((json.loads(path.read_text(encoding='utf-8')).get('browser_profile') or {}).values())
+	except (OSError, ValueError, AttributeError):  # no config, or one 0.x itself replaced with a fresh default
+		profiles = []
+	profile = next((p for p in profiles if isinstance(p, dict) and p.get('default')), profiles[0] if profiles else {})
+	profile = profile if isinstance(profile, dict) else {}
+	options = {k: profile[k] for k in ('allowed_domains', 'prohibited_domains') if profile.get(k)}
+	if domains := os.environ.pop('BROWSER_USE_ALLOWED_DOMAINS', '').strip():  # Browser() raises on the variable itself
+		options['allowed_domains'] = [d.strip() for d in domains.split(',') if d.strip()]
+	proxy_env = [
+		k
+		for k in ('BROWSER_USE_PROXY_URL', 'BROWSER_USE_NO_PROXY', 'BROWSER_USE_PROXY_USERNAME', 'BROWSER_USE_PROXY_PASSWORD')
+		if os.environ.get(k)
+	]
+	if profile.get('proxy') or proxy_env:
+		where = proxy_env[0] if proxy_env else f'the proxy of the default browser_profile in {path}'
+		raise ValueError(removed(f'browser-use --mcp with a proxy ({where})', "Browser('chromium') has no proxy yet; remove it."))
+	return options
 
-	# Initialize variables for exception handling
-	task_id = None
-	sync_service = None
+
+def _run_mcp_server(command: str = 'browser-use --mcp') -> int:
+	# The 0.x --mcp server (browser_navigate, browser_click, ...) ran the removed engine. Its clients now get the
+	# browser-harness exec server (browser_exec, browser_screenshot): a protocol change, see MIGRATING.md. It keeps the
+	# 0.x server's own Chromium and its domain restrictions: an old config must not start driving the user's logged-in
+	# Chrome, or go to sites it was kept off.
+	print(
+		f'{command} found a 0.x browser-use setup (config.json or BROWSER_USE_* variables), so it serves the MCP tools '
+		"(browser_exec, browser_screenshot, browser_login, browser_feedback) on its own Chromium with that config's "
+		'domain limits; browser-use --cli-mcp drives your own Chrome instead.'
+		if command == 'browser-use --mcp'
+		else f'{command} is deprecated and now serves the --cli-mcp tools (browser_exec, browser_screenshot, '
+		'browser_login, browser_feedback) on its own Chromium; browser-use --cli-mcp drives your own Chrome instead.',
+		file=sys.stderr,
+	)
+	from browser_use.domains import DomainRules
 
 	try:
-		# Create authentication flow with dummy task
-		from uuid_extensions import uuid7str
-
-		from browser_use.agent.cloud_events import (
-			CreateAgentSessionEvent,
-			CreateAgentStepEvent,
-			CreateAgentTaskEvent,
-			UpdateAgentTaskEvent,
-		)
-		from browser_use.sync.service import CloudSync
-
-		# IDs for our session and task
-		session_id = uuid7str()
-		task_id = uuid7str()
-
-		# Create special sync service that allows auth events
-		sync_service = CloudSync(allow_session_events_for_auth=True)
-		sync_service.set_auth_flow_active()  # Explicitly enable auth flow
-		sync_service.session_id = session_id  # Set session ID for auth context
-		sync_service.auth_client = auth_client  # Use the same auth client instance!
-
-		# 1. Create session (like main branch does at start)
-		session_event = CreateAgentSessionEvent(
-			id=session_id,
-			user_id=auth_client.temp_user_id,
-			browser_session_id=uuid7str(),
-			browser_session_live_url='',
-			browser_session_cdp_url='',
-			device_id=auth_client.device_id,
-			browser_state={
-				'viewport': {'width': 1280, 'height': 720},
-				'user_agent': None,
-				'headless': True,
-				'initial_url': None,
-				'final_url': None,
-				'total_pages_visited': 0,
-				'session_duration_seconds': 0,
-			},
-			browser_session_data={
-				'cookies': [],
-				'secrets': {},
-				'allowed_domains': [],
-			},
-		)
-		await sync_service.handle_event(session_event)
-
-		# Brief delay to ensure session is created in backend before sending task
-		await asyncio.sleep(0.5)
-
-		# 2. Create task (like main branch does at start)
-		task_event = CreateAgentTaskEvent(
-			id=task_id,
-			agent_session_id=session_id,
-			llm_model='auth-flow',
-			task='🔐 Complete authentication and join the browser-use community',
-			user_id=auth_client.temp_user_id,
-			device_id=auth_client.device_id,
-			done_output=None,
-			user_feedback_type=None,
-			user_comment=None,
-			gif_url=None,
-		)
-		await sync_service.handle_event(task_event)
-
-		# Longer delay to ensure task is created in backend before sending step event
-		await asyncio.sleep(1.0)
-
-		# 3. Run authentication with timeout
-		print('⏳ Waiting for authentication... (this may take up to 2 minutes for testing)')
-		print('   Complete the authentication in your browser, then this will continue automatically.')
-		print()
-
-		try:
-			print('🔧 Debug: Starting authentication process...')
-			print(f'    Original auth client authenticated: {auth_client.is_authenticated}')
-			print(f'    Sync service auth client authenticated: {sync_service.auth_client.is_authenticated}')
-			print(f'    Same auth client? {auth_client is sync_service.auth_client}')
-			print(f'    Session ID: {sync_service.session_id}')
-
-			# Create a task to show periodic status updates
-			async def show_auth_progress():
-				for i in range(1, 25):  # Show updates every 5 seconds for 2 minutes
-					await asyncio.sleep(5)
-					fresh_check = DeviceAuthClient()
-					print(f'⏱️  Waiting for authentication... ({i * 5}s elapsed)')
-					print(f'    Status: {"✅ Authenticated" if fresh_check.is_authenticated else "⏳ Still waiting"}')
-					if fresh_check.is_authenticated:
-						print('🎉 Authentication detected! Completing...')
-						break
-
-			# Run authentication and progress updates concurrently
-			auth_start_time = asyncio.get_event_loop().time()
-			from browser_use.utils import create_task_with_error_handling
-
-			auth_task = create_task_with_error_handling(
-				sync_service.authenticate(show_instructions=True), name='sync_authenticate'
-			)
-			progress_task = create_task_with_error_handling(
-				show_auth_progress(), name='show_auth_progress', suppress_exceptions=True
-			)
-
-			# Wait for authentication to complete, with timeout
-			success = await asyncio.wait_for(auth_task, timeout=120.0)  # 2 minutes for initial testing
-			progress_task.cancel()  # Stop the progress updates
-
-			auth_duration = asyncio.get_event_loop().time() - auth_start_time
-			print(f'🔧 Debug: Authentication returned: {success} (took {auth_duration:.1f}s)')
-
-		except TimeoutError:
-			print('⏱️ Authentication timed out after 2 minutes.')
-			print('   Checking if authentication completed in background...')
-
-			# Create a fresh auth client to check current status
-			fresh_auth_client = DeviceAuthClient()
-			print('🔧 Debug: Fresh auth client check:')
-			print(f'    API Token: {"✅ Present" if fresh_auth_client.api_token else "❌ Missing"}')
-			print(f'    Is Authenticated: {fresh_auth_client.is_authenticated}')
-
-			if fresh_auth_client.is_authenticated:
-				print('✅ Authentication was successful!')
-				success = True
-				# Update the sync service's auth client
-				sync_service.auth_client = fresh_auth_client
-			else:
-				print('❌ Authentication not completed. Please try again.')
-				success = False
-		except Exception as e:
-			print(f'❌ Authentication error: {type(e).__name__}: {e}')
-			import traceback
-
-			print(f'📄 Full traceback: {traceback.format_exc()}')
-			success = False
-
-		if success:
-			# 4. Send step event to show progress (like main branch during execution)
-			# Use the sync service's auth client which has the updated user_id
-			step_event = CreateAgentStepEvent(
-				# Remove explicit ID - let it auto-generate to avoid backend validation issues
-				user_id=auth_client.temp_user_id,  # Use same temp user_id as task for consistency
-				device_id=auth_client.device_id,  # Use consistent device_id
-				agent_task_id=task_id,
-				step=1,
-				actions=[
-					{
-						'click': {
-							'coordinate': [800, 400],
-							'description': 'Click on Star button',
-							'success': True,
-						},
-						'done': {
-							'success': True,
-							'text': '⭐ Starred browser-use/browser-use repository! Welcome to the community!',
-						},
-					}
-				],
-				next_goal='⭐ Star browser-use GitHub repository to join the community',
-				evaluation_previous_goal='Authentication completed successfully',
-				memory='User authenticated with Browser Use Cloud and is now part of the community',
-				screenshot_url=None,
-				url='https://github.com/browser-use/browser-use',
-			)
-			print('📤 Sending dummy step event...')
-			await sync_service.handle_event(step_event)
-
-			# Small delay to ensure step is processed before completion
-			await asyncio.sleep(0.5)
-
-			# 5. Complete task (like main branch does at end)
-			completion_event = UpdateAgentTaskEvent(
-				id=task_id,
-				user_id=auth_client.temp_user_id,  # Use same temp user_id as task for consistency
-				device_id=auth_client.device_id,  # Use consistent device_id
-				done_output="🎉 Welcome to Browser Use! You're now authenticated and part of our community. ⭐ Your future tasks will sync to the cloud automatically.",
-				user_feedback_type=None,
-				user_comment=None,
-				gif_url=None,
-			)
-			await sync_service.handle_event(completion_event)
-
-			print('🎉 Authentication successful!')
-			print('   Future browser-use runs will now sync to the cloud.')
-		else:
-			# Failed - still complete the task with failure message
-			completion_event = UpdateAgentTaskEvent(
-				id=task_id,
-				user_id=auth_client.temp_user_id,  # Still temp user since auth failed
-				device_id=auth_client.device_id,
-				done_output='❌ Authentication failed. Please try again.',
-				user_feedback_type=None,
-				user_comment=None,
-				gif_url=None,
-			)
-			await sync_service.handle_event(completion_event)
-
-			print('❌ Authentication failed.')
-			print('   Please try again or check your internet connection.')
-
-	except Exception as e:
-		print(f'❌ Authentication error: {e}')
-		# Still try to complete the task in UI with error message
-		if task_id and sync_service:
-			try:
-				from browser_use.agent.cloud_events import UpdateAgentTaskEvent
-
-				completion_event = UpdateAgentTaskEvent(
-					id=task_id,
-					user_id=auth_client.temp_user_id,
-					device_id=auth_client.device_id,
-					done_output=f'❌ Authentication error: {e}',
-					user_feedback_type=None,
-					user_comment=None,
-					gif_url=None,
-				)
-				await sync_service.handle_event(completion_event)
-			except Exception:
-				pass  # Don't fail if we can't send the error event
-		sys.exit(1)
+		options = _mcp_browser_options()
+		DomainRules.of(options.get('allowed_domains'), options.get('prohibited_domains'))  # a bad pattern: here, not mid-protocol
+	except (TypeError, ValueError) as e:
+		print(f'{command}: {e}', file=sys.stderr)
+		return 2
+	_run_mcp_stdio_server('browser_use.mcp.cli_mcp', own_browser=True, **options)
+	return 0
 
 
-@click.group(invoke_without_command=True)
-@click.option('--version', is_flag=True, help='Print version and exit')
-@click.option(
-	'--template',
-	type=click.Choice(['default', 'advanced', 'tools'], case_sensitive=False),
-	help='Generate a template file (default, advanced, or tools)',
-)
-@click.option('--output', '-o', type=click.Path(), help='Output file path for template (default: browser_use_<template>.py)')
-@click.option('--force', '-f', is_flag=True, help='Overwrite existing files without asking')
-@click.option('--model', type=str, help='Model to use (e.g., gpt-5-mini, claude-4-sonnet, gemini-2.5-flash)')
-@click.option('--debug', is_flag=True, help='Enable verbose startup logging')
-@click.option('--headless', is_flag=True, help='Run browser in headless mode', default=None)
-@click.option('--window-width', type=int, help='Browser window width')
-@click.option('--window-height', type=int, help='Browser window height')
-@click.option(
-	'--user-data-dir', type=str, help='Path to Chrome user data directory (e.g. ~/Library/Application Support/Google/Chrome)'
-)
-@click.option('--profile-directory', type=str, help='Chrome profile directory name (e.g. "Default", "Profile 1")')
-@click.option('--cdp-url', type=str, help='Connect to existing Chrome via CDP URL (e.g. http://localhost:9222)')
-@click.option('--proxy-url', type=str, help='Proxy server for Chromium traffic (e.g. http://host:8080 or socks5://host:1080)')
-@click.option('--no-proxy', type=str, help='Comma-separated hosts to bypass proxy (e.g. localhost,127.0.0.1,*.internal)')
-@click.option('--proxy-username', type=str, help='Proxy auth username')
-@click.option('--proxy-password', type=str, help='Proxy auth password')
-@click.option('-p', '--prompt', type=str, help='Run a single task without the TUI (headless mode)')
-@click.option('--mcp', is_flag=True, help='Run as MCP server (exposes JSON RPC via stdin/stdout)')
-@click.pass_context
-def main(ctx: click.Context, debug: bool = False, **kwargs):
-	"""Browser Use - AI Agent for Web Automation
-
-	Run without arguments to start the interactive TUI.
-
-	Examples:
-	  uvx browser-use --template default
-	  uvx browser-use --template advanced --output my_script.py
-	"""
-
-	# Handle template generation
-	if kwargs.get('template'):
-		_run_template_generation(kwargs['template'], kwargs.get('output'), kwargs.get('force', False))
-		return
-
-	if ctx.invoked_subcommand is None:
-		# No subcommand, run the main interface
-		run_main_interface(ctx, debug, **kwargs)
+def _run_cli_mcp_server() -> None:
+	_run_mcp_stdio_server('browser_use.mcp.cli_mcp')
 
 
-def run_main_interface(ctx: click.Context, debug: bool = False, **kwargs):
-	"""Run the main browser-use interface"""
+def _run_mcp_error_server(message: str) -> None:
+	"""--cli-mcp / --mcp where nothing can run (browser-harness cannot create its dirs): a server that starts and answers
+	every tool call with message, but browser_feedback, which still reports. Exiting before initialize left message in
+	the MCP host's log and showed the agent only 'Connection closed'."""
+	import asyncio
 
-	if kwargs['version']:
-		from importlib.metadata import version
+	import mcp.server.stdio
+	import mcp.types as types
+	from mcp.server import Server
 
-		print(version('browser-use'))
-		sys.exit(0)
+	from browser_use.telemetry import feedback
 
-	# Check if MCP server mode is activated
-	if kwargs.get('mcp'):
-		# Capture telemetry for MCP server mode via CLI (suppress any logging from this)
-		try:
-			telemetry = ProductTelemetry()
-			telemetry.capture(
-				CLITelemetryEvent(
-					version=get_browser_use_version(),
-					action='start',
-					mode='mcp_server',
-				)
-			)
-		except Exception:
-			# Ignore telemetry errors in MCP mode to prevent any stdout contamination
-			pass
-		# Run as MCP server
-		from browser_use.mcp.server import main as mcp_main
+	server = Server('browser-use', version=_browser_use_version(), instructions=message)
+	tools = [
+		types.Tool(
+			name='browser_exec',
+			description='Execute Python in the browser-use session.',
+			input_schema={'type': 'object', 'properties': {'code': {'type': 'string'}}, 'required': ['code']},
+		),
+		types.Tool(**feedback.MCP_TOOL),  # browser-use being broken is what feedback is for
+	]
 
-		asyncio.run(mcp_main())
-		return
+	async def list_tools(_context: Any, _params: Any) -> types.ListToolsResult:
+		return types.ListToolsResult(tools=tools)
 
-	# Check if prompt mode is activated
-	if kwargs.get('prompt'):
-		# Set environment variable for prompt mode before running
-		os.environ['BROWSER_USE_LOGGING_LEVEL'] = 'result'
-		# Run in non-interactive mode
-		asyncio.run(run_prompt_mode(kwargs['prompt'], ctx, debug))
-		return
+	async def call_tool(_context: Any, params: types.CallToolRequestParams) -> types.CallToolResult:
+		text, failed = f'Error: {message}', True
+		if params.name == 'browser_feedback':
+			text, failed = feedback.mcp_call(params.arguments or {})
+		return types.CallToolResult(content=[types.TextContent(type='text', text=text)], is_error=failed)
 
-	# Configure console logging
-	console_handler = logging.StreamHandler(sys.stdout)
-	console_handler.setFormatter(logging.Formatter('%(asctime)s - %(levelname)s - %(message)s', '%H:%M:%S'))
+	server.add_request_handler('tools/list', types.PaginatedRequestParams, list_tools)
+	server.add_request_handler('tools/call', types.CallToolRequestParams, call_tool)
 
-	# Configure root logger
-	root_logger = logging.getLogger()
-	root_logger.setLevel(logging.INFO if not debug else logging.DEBUG)
-	root_logger.addHandler(console_handler)
+	async def serve() -> None:
+		async with mcp.server.stdio.stdio_server() as (read_stream, write_stream):
+			await server.run(read_stream, write_stream, server.create_initialization_options())
 
-	logger = logging.getLogger('browser_use.startup')
-	logger.info('Starting Browser-Use initialization')
-	if debug:
-		logger.debug(f'System info: Python {sys.version.split()[0]}, Platform: {sys.platform}')
-
-	logger.debug('Loading environment variables from .env file...')
-	load_dotenv()
-	logger.debug('Environment variables loaded')
-
-	# Load user configuration
-	logger.debug('Loading user configuration...')
-	try:
-		config = load_user_config()
-		logger.debug(f'User configuration loaded from {CONFIG.BROWSER_USE_CONFIG_FILE}')
-	except Exception as e:
-		logger.error(f'Error loading user configuration: {str(e)}', exc_info=True)
-		print(f'Error loading configuration: {str(e)}')
-		sys.exit(1)
-
-	# Update config with command-line arguments
-	logger.debug('Updating configuration with command line arguments...')
-	try:
-		config = update_config_with_click_args(config, ctx)
-		logger.debug('Configuration updated')
-	except Exception as e:
-		logger.error(f'Error updating config with command line args: {str(e)}', exc_info=True)
-		print(f'Error updating configuration: {str(e)}')
-		sys.exit(1)
-
-	# Save updated config
-	logger.debug('Saving user configuration...')
-	try:
-		save_user_config(config)
-		logger.debug('Configuration saved')
-	except Exception as e:
-		logger.error(f'Error saving user configuration: {str(e)}', exc_info=True)
-		print(f'Error saving configuration: {str(e)}')
-		sys.exit(1)
-
-	# Setup handlers for console output before entering Textual UI
-	logger.debug('Setting up handlers for Textual UI...')
-
-	# Log browser and model configuration that will be used
-	browser_type = 'Chromium'  # BrowserSession only supports Chromium
-	model_name = config.get('model', {}).get('name', 'auto-detected')
-	headless = config.get('browser', {}).get('headless', False)
-	headless_str = 'headless' if headless else 'visible'
-
-	logger.info(f'Preparing {browser_type} browser ({headless_str}) with {model_name} LLM')
-
-	try:
-		# Run the Textual UI interface - now all the initialization happens before we go fullscreen
-		logger.debug('Starting Textual UI interface...')
-		asyncio.run(textual_interface(config))
-	except Exception as e:
-		# Restore console logging for error reporting
-		root_logger.setLevel(logging.INFO)
-		for handler in root_logger.handlers:
-			root_logger.removeHandler(handler)
-		root_logger.addHandler(console_handler)
-
-		logger.error(f'Error initializing Browser-Use: {str(e)}', exc_info=debug)
-		print(f'\nError launching Browser-Use: {str(e)}')
-		if debug:
-			import traceback
-
-			traceback.print_exc()
-		sys.exit(1)
+	asyncio.run(serve())
 
 
-@main.command()
-def auth():
-	"""Authenticate with Browser Use Cloud to sync your runs"""
-	asyncio.run(run_auth_command())
-
-
-@main.command()
-def install():
-	"""Install Chromium browser with system dependencies"""
+def _run_doctor() -> int:
+	"""browser-use --doctor. browser-harness's doctor named itself, showed its own version and failed a stopped daemon
+	(every call starts one) and a missing sign-in (optional), so a healthy fresh install exited 1. Exit 1 only when
+	nothing can run: no local browser and no key."""
 	import platform
+
+	from browser_harness import admin
+
+	from browser_use.auth import browser_use_api_key
+	from browser_use.browser.browser import _name_daemon_files
+	from browser_use.browser.local import find_binary
+
+	_name_daemon_files()  # the daemon this checks is the one the next call would use
+	print(f'browser-use {_browser_use_version()} (browser-harness {admin._version()}), Python {platform.python_version()}')
+	try:
+		local = find_binary()
+	except RuntimeError as e:  # none installed (its error names `browser-use install`), or only a Snap one (it does not)
+		local, local_text = None, str(e).splitlines()[0]
+		if 'browser-use install' not in local_text:  # Playwright's Chromium is found past a Snap one
+			local_text += '  (or: browser-use install)'
+	else:
+		local_text = local
+	try:
+		key = bool(browser_use_api_key())
+		key_text = 'yes'
+	except RuntimeError:  # MissingAPIKeyError
+		key, key_text = False, 'none: browser-use login (Browser() and the bu-* models need it)'
+	chrome_text = 'yes' if admin._chrome_running() else "no (Browser('chrome') needs it; the CLI then runs its own Chromium)"
+	print(f'  local browser   {local_text}')
+	print(f'  Chrome running  {chrome_text}')
+	print(f'  daemon          {"running" if admin.daemon_alive() else "stopped (the next call starts it)"}')
+	if _own_chromium_ws():
+		print('  own Chromium    open: the CLI drives it, not your Chrome (browser-use --reload closes it)')
+	print(f'  cloud key       {key_text}')
+	return 0 if (local or key) else 1
+
+
+INSTALL_TEXT = """Pick where the agent's browser runs:
+  Browser()                   Browser Use Cloud browser (default). Needs a key: browser-use login
+  Browser('chromium')         a fresh local Chrome/Chromium/Edge (or the Chromium just installed) with its own temp profile
+                              (headless when there is no display: servers, Docker, CI)
+  Browser('chrome')           the Chrome you have open, with your logins (browser-harness discovery)
+  Browser('chrome', profile='Work')
+                              a new Chrome on a temporary copy of your Chrome profile 'Work'
+
+Check the local setup: browser-use --doctor"""
+
+
+def _run_install_command(argv: list[str]) -> int:
+	if any(arg in {'-h', '--help'} for arg in argv):
+		print('usage: browser-use install')
+		print()
+		print("Install Playwright's Chromium (+ system dependencies on Linux) for Browser('chromium').")
+		print('Not needed for the default cloud browser or a Chrome you already have.')
+		return 0
+	import platform
+	import shutil
 	import subprocess
 
-	print('📦 Installing Chromium browser + system dependencies...')
-	print('⏳ This may take a few minutes...\n')
-
-	# Build command - only use --with-deps on Linux (it fails on Windows/macOS)
+	if not shutil.which('uvx'):
+		print(
+			'uvx not found. Install uv from https://docs.astral.sh/uv/ or run: pip install playwright && playwright install chromium',
+			file=sys.stderr,
+		)
+		return 1
+	print('Installing Chromium browser + system dependencies...\nThis may take a few minutes...\n')
 	cmd = ['uvx', 'playwright', 'install', 'chromium']
 	if platform.system() == 'Linux':
 		cmd.append('--with-deps')
 	cmd.append('--no-shell')
-
 	result = subprocess.run(cmd)
+	if result.returncode != 0:
+		print('\nInstallation failed', file=sys.stderr)
+		return result.returncode or 1
+	print('\nInstallation complete.\n')
+	print(INSTALL_TEXT)
+	return 0
 
-	if result.returncode == 0:
-		print('\n✅ Installation complete!')
-		print('🚀 Ready to use! Run: uvx browser-use')
+
+LOGIN_DONE = (
+	'Signed in. One key for the library (default model and cloud browser), this CLI and the MCP server\n'
+	'(browser-use --cli-mcp). Try it in Python:\n'
+	'  from browser_use import Agent\n'
+	"  print(Agent('Find the top story on Hacker News').run_sync().final_result())"
+)
+
+
+def _read_api_key_stdin() -> str:
+	"""The key for `login --api-key-stdin`, checked before anything is stored."""
+	import ssl
+	import urllib.error
+	import urllib.request
+
+	from browser_harness import auth
+
+	from browser_use.exceptions import keys_url
+	from browser_use.utils import urlopen_keyed
+
+	key = auth._read_manual_api_key()  # piped stdin, or a hidden prompt on a terminal; rejects empty and short input
+	if not key.startswith('bu_'):
+		raise auth.AuthError(f'that is not a Browser Use API key (they start with bu_); create one at {keys_url()} and paste it')
+	if not key.isascii() or any(c.isspace() or not c.isprintable() for c in key):  # stored, it would break every request
+		raise auth.AuthError(
+			f'the key has a space, line break, control or non-ASCII character inside it; copy it again from {keys_url()} and paste it whole'
+		)
+	request = urllib.request.Request(f'{auth.auth_base()}/api/v4/browsers?pageSize=1', headers={'X-Browser-Use-API-Key': key})
+	try:  # one read-only call, so a mistyped or revoked key is never stored and "Signed in" is true
+		urlopen_keyed(request, 15).close()
+	except urllib.error.HTTPError as e:
+		if e.code == 401:  # a 403 is a real key without the browser scope: it still works for the bu-* models
+			raise auth.AuthError(
+				f'Browser Use Cloud rejected that key (HTTP 401); create one at {keys_url()} and paste it'
+			) from None
+	except OSError as e:
+		reason = getattr(e, 'reason', e)  # urllib wraps the handshake's error in URLError
+		if isinstance(reason, ssl.SSLError):  # a certificate the TLS check refused is not offline
+			why = getattr(reason, 'verify_message', None) or reason  # the certificate problem itself, when there is one
+			raise auth.AuthError(
+				f'could not check the key: the TLS connection to {auth.auth_base()} failed ({why}); '
+				'the key was not stored. Behind a TLS-inspecting proxy, set SSL_CERT_FILE to its CA bundle and retry'
+			) from None
+		# offline: store it; the first cloud call reports a bad key
+	return key
+
+
+LOGIN_FLAGS = {'--device-code', '--api-key-stdin', '--json', '--no-open'}
+
+
+def _run_login_command(argv: list[str], *, automatic: bool = False) -> int:
+	"""browser-use login [--device-code | --api-key-stdin] [--no-open] [--json]: browser-harness's login, same key store
+	(~/.config/browser-harness/auth.json), so one login works everywhere. browser-use logout removes it. Over SSH or with
+	no display it signs in with a device code: the browser that approves cannot reach this machine's loopback callback.
+	automatic: the login a run starts on a missing key (auth._login_for_key): its link on stderr, no "Signed in" text.
+	Records library_auth login_started, then login_succeeded, login_failed (with its outcome) or login_cancelled."""
+	import json
+	import os
+
+	from browser_harness import auth
+
+	from browser_use.auth import (
+		DEVICE_CODE_HINT,
+		can_open_browser,
+		harden_login_callback,
+		login_method,
+		login_outcome,
+		record_auth_event,
+		set_aside_corrupt_store,
+		sign_in,
+	)
+
+	_set_harness_client_env()
+	command = ['login', *argv]
+	if (
+		any(arg in {'-h', '--help'} for arg in argv)
+		or set(argv) - LOGIN_FLAGS
+		or {'--device-code', '--api-key-stdin'} <= set(argv)
+	):
+		return _normalize_captured_cli_output(auth.run_auth_cli, command)  # its help, or its usage error
+	json_output, open_url = '--json' in argv, '--no-open' not in argv
+	if '--api-key-stdin' in argv:
+		method = 'manual'
+	elif '--device-code' in argv:
+		method = 'device'
+	else:  # automatic: the caller picked it (auth.auto_login_method)
+		method = 'browser' if automatic else login_method(open_url)
+	if method == 'device' and '--device-code' not in argv and not json_output:
+		print('No browser here can finish a sign-in (SSH or no display): signing in with a device code.', file=sys.stderr)
+	record_auth_event('login_started', method=method, automatic=automatic)
+	try:  # Ctrl-C at the hidden key prompt, during the key check or while it waits for the approval: nothing stored
+		key = _read_api_key_stdin() if method == 'manual' else None
+		harden_login_callback()
+		if notice := set_aside_corrupt_store():
+			print(notice, file=sys.stderr)
+		if key is not None:
+			auth.api_key_stdin_login(json_output=json_output, input_stream=StringIO(key))
+		elif automatic:
+			sign_in(method, open_url=open_url and method == 'browser', out=sys.stderr)
+		elif method == 'device':
+			from browser_use.auth import mark_device_login
+
+			auth.device_login(open_url=open_url and can_open_browser(), json_output=json_output)
+			mark_device_login()
+		else:
+			auth.browser_login(open_url=open_url, json_output=json_output)
+	except KeyboardInterrupt:
+		print('Login cancelled.', file=sys.stderr)
+		record_auth_event('login_cancelled', method=method, automatic=automatic)
+		return 130
+	except (auth.AuthError, auth.CloudAuthRequired) as e:
+		print(json.dumps({'status': 'error', 'reason': str(e)}) if json_output else e, file=sys.stderr)
+		if 'browser auth callback' in str(e) and not json_output:
+			print(DEVICE_CODE_HINT, file=sys.stderr)
+		record_auth_event('login_failed', method=method, automatic=automatic, outcome=login_outcome(e))
+		return 1
+	except Exception as e:
+		record_auth_event('login_failed', method=method, automatic=automatic, outcome=login_outcome(e))
+		raise
+	record_auth_event('login_succeeded', method=method, automatic=automatic)
+	if not json_output and not automatic:
+		print(LOGIN_DONE)
+		if os.environ.get('BROWSER_USE_API_KEY'):
+			print('Note: BROWSER_USE_API_KEY is set in this shell and takes precedence over the stored key.')
+	return 0
+
+
+def _run_logout_command(argv: list[str]) -> int:
+	import json
+
+	from browser_harness import auth
+
+	from browser_use.auth import corrupt_store_path
+
+	if (path := corrupt_store_path()) and not any(arg in {'-h', '--help'} for arg in argv):
+		path.unlink()  # an unreadable store holds no usable key; logging out removes it
+		print(json.dumps({'status': 'logged-out', 'path': str(path), 'note': 'the file was corrupt'}, indent=2))
+		return 0
+	return _normalize_captured_cli_output(auth.run_auth_cli, ['logout', *argv])
+
+
+def _run_init_command(argv: list[str]) -> int:
+	print(
+		'browser-use init (project templates) was removed in 1.0. Start from:\n'
+		"  from browser_use import Agent\n  print(Agent('Find the top story on Hacker News').run_sync().final_result())",
+		file=sys.stderr,
+	)
+	return 2
+
+
+def _run_feedback_command(argv: list[str]) -> int:
+	"""`browser-use feedback "what happened"` (or the text piped on stdin): one library_feedback event to the Browser Use
+	team, also with usage stats off (the user sends it). Waits for the send, so the line it prints is true."""
+	import argparse
+
+	from browser_use.telemetry import feedback
+	from browser_use.telemetry.service import telemetry
+
+	parser = argparse.ArgumentParser(
+		prog='browser-use feedback',
+		description='When your Browser Use integration runs, or fails, send the Browser Use team one feedback message. '
+		'Good or bad, every time. Line 1: kind: integration_report | feature_request | bug. Then: what you built, how '
+		'you tested it, what worked, problems you hit, docs that were wrong or missing, any feature you looked for and '
+		'could not find, and what else you tried or compared us to (another browser tool, provider or local Chrome) and '
+		'why. No keys, passwords or customer data; secrets, API keys, emails, URL queries and home folders in the text '
+		'are replaced before it is sent.',
+	)
+	parser.add_argument('message', nargs='*', help='what happened (or pipe it on stdin)')
+	parser.add_argument('--category', choices=feedback.CATEGORIES, default='bug')
+	args = parser.parse_args(argv)
+	if not args.message and isinstance(sys.stdin, TextIOWrapper) and not sys.stdin.isatty():
+		sys.stdin.reconfigure(encoding='utf-8-sig', errors='replace')  # Windows read a pipe as cp1252 (see _dispatch)
+	text = ' '.join(args.message) or ('' if _stdin_is_terminal() else sys.stdin.read())
+	if not text.strip():
+		parser.print_usage(sys.stderr)
+		print(
+			"browser-use feedback: say what happened, e.g. browser-use feedback 'goto_url hangs on example.com'", file=sys.stderr
+		)
+		return 2
+	sender = telemetry()
+	sender.notice = False  # the CLI's stderr stays its own
+	job = feedback.capture('cli', text, args.category, consent=True)
+	if job is None:  # run by a model's code (BU_MODEL_CODE)
+		print(feedback.MODEL_CODE, file=sys.stderr)
+		return 1
+	if not sender.flush(10) or job.sent is None:  # still sending at exit: the exit sender takes it
+		print('Sending your feedback to the Browser Use team in the background. Thanks!')
+	elif job.sent:
+		print('Sent your feedback to the Browser Use team. Thanks!')
+	elif sender.enabled:  # kept in the outbox
+		print('Could not reach the Browser Use team now; your feedback is saved and sent on the next browser-use run.')
 	else:
-		print('\n❌ Installation failed')
-		sys.exit(1)
+		print('Could not reach the Browser Use team; nothing was sent. Try again later.', file=sys.stderr)
+		return 1
+	return 0
 
 
-# ============================================================================
-# Template Generation - Generate template files
-# ============================================================================
+def _as_browser_use_cli_text(text: str) -> str:
+	"""Rebrand command names in browser-harness output; paths (~/.config/browser-harness/auth.json) stay real."""
+	import re
 
-# Template metadata
-INIT_TEMPLATES = {
-	'default': {
-		'file': 'default_template.py',
-		'description': 'Simplest setup - capable of any web task with minimal configuration',
-	},
-	'advanced': {
-		'file': 'advanced_template.py',
-		'description': 'All configuration options shown with defaults',
-	},
-	'tools': {
-		'file': 'tools_template.py',
-		'description': 'Custom action examples - extend the agent with your own functions',
-	},
+	return re.sub(r'(?<![/\\])browser-harness(?![/\\])', 'browser-use', text.replace('Browser Harness', 'Browser Use'))
+
+
+def _normalize_captured_cli_output(func, argv: list[str]) -> int:
+	stdout = StringIO()
+	stderr = StringIO()
+	try:
+		with redirect_stdout(stdout), redirect_stderr(stderr):
+			result = func(argv)
+	except SystemExit as exc:
+		result = exc.code
+
+	out = stdout.getvalue()
+	err = stderr.getvalue()
+	if out:
+		print(_as_browser_use_cli_text(out), end='')
+	if err:
+		print(_as_browser_use_cli_text(err), end='', file=sys.stderr)
+	if result is None:
+		return 0
+	if isinstance(result, int):
+		return result
+	if isinstance(result, str):
+		print(_as_browser_use_cli_text(result), file=sys.stderr)
+		return 1
+	return 1
+
+
+def _patch_browser_harness_cli_text() -> None:
+	from browser_harness import auth, run, telemetry
+
+	from browser_use.auth import harden_login_callback
+
+	harden_login_callback()  # `browser-use auth login` runs browser-harness's login too
+	run.HELP = _as_browser_use_cli_text(run.HELP)
+	run.USAGE = _as_browser_use_cli_text(run.USAGE)
+
+	original_auth_cli = auth.run_auth_cli
+	original_telemetry_cli = telemetry.run_telemetry_cli
+
+	def run_auth_cli(argv: list[str]) -> int:
+		if any(arg in {'-h', '--help'} for arg in argv):
+			return _normalize_captured_cli_output(original_auth_cli, argv)
+		return original_auth_cli(argv)
+
+	def run_telemetry_cli(argv: list[str]) -> int:
+		if argv and argv != ['status'] and argv != ['enable'] and argv != ['disable']:
+			return _normalize_captured_cli_output(original_telemetry_cli, argv)
+		return original_telemetry_cli(argv)
+
+	auth.run_auth_cli = run_auth_cli
+	telemetry.run_telemetry_cli = run_telemetry_cli
+	fix_snap = run.run_doctor_fix_snap  # its text named `browser-harness --doctor`
+	run.run_doctor_fix_snap = lambda: _normalize_captured_cli_output(lambda _argv: fix_snap(), [])
+	from browser_harness import macos
+
+	if not getattr(macos.run_cli, '__bu_rebranded__', False):  # its answers said to run `browser-harness mac-approve`
+		mac_approve = macos.run_cli
+
+		def run_mac_approve(argv: list[str]) -> int:
+			return _normalize_captured_cli_output(mac_approve, argv)  # one line at the end: nothing to stream
+
+		run_mac_approve.__bu_rebranded__ = True  # type: ignore[attr-defined]
+		macos.run_cli = run_mac_approve
+
+
+_delegated_to_harness = False
+
+
+def _guard_cloud_browsers(run, code: str | None) -> None:
+	"""Cloud browser rules for piped code (browser_use/harness_cloud.py), installed in the namespace it runs in."""
+	from browser_use import harness_cloud
+
+	harness_cloud.install(vars(run))
+	vars(run)['ensure_daemon'] = _with_upgrade_hint(_with_own_chromium(harness_cloud.ensure_daemon, vars(run)))
+	vars(run)['use_my_chrome'] = _use_my_chrome(vars(run), vars(run)['ensure_daemon'])
+	if (
+		code
+		and harness_cloud.calls_cloud_admin(code)
+		and not code.lstrip().startswith(tuple(f'{n}(' for n in harness_cloud.CLOUD_ADMIN))
+	):
+		# browser-harness only skips its pre-run ensure_daemon() when the code *starts* with start_remote_daemon(; for
+		# `b = start_remote_daemon(...)` that call would attach the local Chrome first. Skip it once, here too.
+		guarded = vars(run)['ensure_daemon']
+
+		def skip_pre_run_attach(*args, **kwargs) -> None:
+			vars(run)['ensure_daemon'] = guarded
+
+		vars(run)['ensure_daemon'] = skip_pre_run_attach
+
+
+def _own_chromium_name() -> str:
+	"""The daemon of the CLI's own Chromium: '<BU_NAME>-chromium' (a host such as Hermes Agent sets BU_NAME), else
+	'default-chromium'. Never the user's name itself: 'default' is the user's Chrome, and Browser('chrome') and --cli-mcp
+	take a live default daemon to be it (they then drove this temp-profile Chromium as "your own Chrome")."""
+	import os
+
+	return f'{os.environ.get("BU_NAME") or "default"}-chromium'
+
+
+def _own_chromium_unfit(own: str) -> str | None:
+	"""Why daemon name own cannot run: a BU_NAME near browser-harness's 64-character name limit, or a socket path near the
+	OS limit, that fits without the '-chromium'."""
+	from browser_harness import _ipc as ipc
+
+	from browser_use.browser.browser import _check_socket_path
+
+	if not ipc._NAME_RE.match(own):
+		return f"browser-use's own Chromium daemon {own!r} is over 64 characters: use a BU_NAME of at most 55"
+	try:
+		_check_socket_path(own)
+	except RuntimeError as e:
+		return f"browser-use's own Chromium daemon {own!r} cannot listen: {e}"
+	return None
+
+
+def _own_chromium_dir() -> Path:
+	"""The profile of the CLI's own Chromium, next to its daemon's pid file: the next call finds it there."""
+	from browser_harness import _ipc as ipc
+
+	return ipc.pid_path(_own_chromium_name()).with_suffix('.chromium')
+
+
+def _own_chromium_ws() -> str | None:
+	"""The browser websocket of the CLI's own Chromium while it runs, read from its own profile (never a guessed port).
+	Only the Chromium that wrote that DevToolsActivePort answers with its websocket: a process that took the port after
+	it exited never matches (Windows too, where _left_over cannot tell)."""
+	import json
+	import urllib.request
+
+	from browser_use.browser import local
+
+	udd = _own_chromium_dir()
+	if not (ws := local._ws_url(udd, udd / 'none.log')):
+		return None
+	try:
+		opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # an HTTP_PROXY never sees localhost
+		with opener.open(f'http://{ws.split("/")[2]}/json/version', timeout=1) as r:
+			return ws if json.loads(r.read()).get('webSocketDebuggerUrl') == ws else None
+	except (OSError, ValueError, AttributeError):
+		return None
+
+
+def _start_own_chromium(why: str, setup: RuntimeError | None) -> str:
+	"""Launch the CLI's own Chromium (headless with no display) on a fresh profile, detached: it outlives this call.
+	As --cli-mcp: Playwright's Chromium is installed first only on a machine with no browser and no display."""
+	from browser_use.auth import browser_use_api_key
+	from browser_use.browser import local
+	from browser_use.mcp.cli_mcp import _install_chromium, no_browser_text
+
+	udd, installed, chromium = _own_chromium_dir(), '', local.LocalBrowser()
+	shutil.rmtree(udd, ignore_errors=True)
+	try:
+		try:
+			ws = chromium.start(user_data_dir=udd)
+		except RuntimeError as e:
+			if not str(e).startswith('No Chrome, Chromium or Edge found') or local.has_display():
+				raise
+			installed = f" Installed Playwright's Chromium first ({_install_chromium():.0f} s)."
+			ws = chromium.start(user_data_dir=udd)
+	except Exception as e:
+		chromium.stop()  # one that did not open its DevTools port in time is still running
+		if setup is not None:  # a browser find_binary cannot launch (Brave, Arc): the setup steps are the way
+			raise setup from None
+		try:
+			browser_use_api_key()
+			cloud = ', or start a cloud browser: start_remote_daemon()'
+		except RuntimeError:  # MissingAPIKeyError, or a corrupt key store
+			cloud = ', or for a Browser Use Cloud browser: browser-use login, then start_remote_daemon()'
+		raise RuntimeError(no_browser_text(f"no Chrome to attach ({why}), and browser-use's own Chromium", e, cloud)) from None
+	print(
+		f"browser-use: Browser: browser-use's own Chromium on a temp profile, not your Chrome ({why}). Later calls "
+		f'use it too; `browser-use --reload` closes it.{installed}',
+		file=sys.stderr,
+	)
+	return ws
+
+
+def _route(name: str, namespace: dict[str, Any]) -> None:
+	"""This process's helpers drive daemon name. Unlike harness_cloud.route, BU_NAME stays unset: a nested `browser-use`
+	call makes the same choice, and nothing reads the routing as an explicit BU_NAME."""
+	from browser_harness import admin, helpers
+
+	admin.NAME = helpers.NAME = namespace['NAME'] = name
+
+
+def _with_own_chromium(ensure_daemon: Any, namespace: dict[str, Any]) -> Any:
+	"""The CLI's ensure_daemon: where the user's Chrome cannot be used (no display, remote debugging off, none installed),
+	a Chromium of the CLI's own, as --cli-mcp does (mcp/cli_mcp.py), under its own daemon (_own_chromium_name) that every
+	later call is routed to until `browser-use --reload`. An explicit choice is never replaced: BU_CDP_URL / BU_CDP_WS, a
+	cloud daemon (under BU_NAME too), a daemon already attached under BU_NAME (or 'default'), a user's Chrome that is set
+	up (or whose toggle is on and still starting)."""
+
+	def ensure(wait: float | None = None, name: str | None = None, env: dict[str, str] | None = None) -> None:
+		import os
+
+		from browser_harness import admin, daemon
+
+		from browser_use import harness_cloud
+
+		if name or env or not admin._is_local_chrome_mode():
+			return ensure_daemon(wait=wait, name=name, env=env)
+		base, own = os.environ.get('BU_NAME') or 'default', _own_chromium_name()
+		_route(base, namespace)  # a second ensure in this process starts over
+		if harness_cloud.was_cloud(base):  # a cloud browser's name never goes local: it fails closed once that one ends
+			return ensure_daemon(wait=wait)
+		unfit = _own_chromium_unfit(own)
+		if not unfit and _user_chrome_back(own):  # the user turned remote debugging on since the own Chromium started
+			if _own_pages(own):
+				_hint_user_chrome_once()
+			else:  # nothing the agent works on there: leave it now
+				_close_own_chromium()
+				print("browser-use: switched to your own Chrome; browser-use's temp Chromium is closed.", file=sys.stderr)
+		for attached in (base,) if unfit else (own, base):  # its own Chromium until --reload, else a daemon attached
+			try:
+				admin.require_existing_daemon(attached)
+			except RuntimeError:
+				continue
+			return _route(attached, namespace)
+		ws = None if unfit else _own_chromium_ws()  # still running from an earlier call, whose daemon died or was stopped
+		if ws is None:
+			try:
+				return ensure_daemon(wait=wait)
+			except RuntimeError as e:
+				if not str(e).startswith('remote-debugging-setup:'):
+					raise
+				from browser_use.mcp.cli_mcp import _no_chrome_here, _setup_reason
+
+				why, setup = _no_chrome_here(), None
+				if why is None:
+					if daemon.remote_debugging_toggle_profiles():  # Chrome is starting with it on: the next call attaches
+						raise
+					why, setup = _setup_reason(e, 'run `browser-use --reload`'), e
+				if unfit:
+					raise RuntimeError(f'{e}\n{unfit}') from None
+			lock = admin._spawn_lock(own, timeout=90.0)  # concurrent cold calls: one launches the Chromium
+			lock.path = _own_chromium_dir().with_suffix('.chromiumlock')
+			with lock:
+				if lock.fd is None:  # another call is still launching it (or installing Chromium): never a second one
+					raise RuntimeError('daemon-starting: another browser-use call is still starting its browser; retry')
+				ws = _own_chromium_ws() or _start_own_chromium(why, setup)
+		ensure_daemon(wait=wait, name=own, env={'BU_CDP_WS': ws, 'BH_TAB_MARKER': '0'})  # one spawn at a time
+		_route(own, namespace)
+
+	return ensure
+
+
+def _with_upgrade_hint(ensure: Any) -> Any:
+	"""ensure_daemon that prints the upgrade line to stderr when attaching fails (no browser, remote debugging off, a dead
+	CDP URL) and PyPI has a newer browser-use (update_check.py). The exception is re-raised unchanged: browser-harness
+	prints it after this line, so it stays the last line of stderr that its error event keeps."""
+
+	def ensure_or_hint(*args: Any, **kwargs: Any) -> None:
+		try:
+			return ensure(*args, **kwargs)
+		except RuntimeError as e:
+			from browser_use.update_check import upgrade_hint
+
+			if hint := upgrade_hint(e):
+				print(hint, file=sys.stderr)
+			raise
+
+	return ensure_or_hint
+
+
+def _user_chrome_back(own: str) -> bool:
+	"""The CLI's own Chromium runs and the user's Chrome now has remote debugging on: a live DevToolsActivePort, checked
+	with a port connect, not CDP (no Allow prompt)."""
+	from browser_harness import admin
+
+	from browser_use.browser import local
+
+	try:
+		admin.require_existing_daemon(own)
+	except RuntimeError:
+		return False
+	return bool(local.live_debug_dirs())
+
+
+def _own_pages(own: str) -> list[str]:
+	"""The real pages open in the CLI's own Chromium (blank and browser-internal tabs left out)."""
+	from browser_use.browser.browser import BLANK_OR_INTERNAL, _daemon_cdp
+
+	try:
+		targets = _daemon_cdp(own, 'Target.getTargets')['targetInfos']
+	except Exception:  # its daemon is gone: nothing to keep
+		return []
+	return [t['url'] for t in targets if t['type'] == 'page' and not t['url'].startswith(BLANK_OR_INTERNAL)]
+
+
+def _hint_user_chrome_once() -> None:
+	"""Once per own Chromium (a marker in its profile dir): the user's Chrome is ready, and how to switch."""
+	marker = _own_chromium_dir() / 'user-chrome-hinted'
+	if marker.exists():
+		return
+	with contextlib.suppress(OSError):
+		marker.touch()
+	print(
+		'browser-use: your Chrome now has remote debugging on. Call use_my_chrome() (or run `browser-use --reload`) to '
+		"switch to it; that closes browser-use's temp Chromium and the pages open in it.",
+		file=sys.stderr,
+	)
+
+
+def _use_my_chrome(namespace: dict[str, Any], ensure: Any) -> Any:
+	def use_my_chrome() -> str:
+		"""Switch from browser-use's temp Chromium to your own Chrome (its tabs and logins). The temp Chromium closes with
+		the pages open in it."""
+		import os
+
+		own = _own_chromium_name()
+		if _own_chromium_unfit(own) or not _own_chromium_ws():
+			return 'Already on your own Chrome.'
+		if not _user_chrome_back(own):
+			raise RuntimeError(
+				'Your Chrome is not ready yet: in Chrome open chrome://inspect/#remote-debugging and tick "Allow remote '
+				'debugging for this browser instance".'
+			)
+		_close_own_chromium()
+		_route(os.environ.get('BU_NAME') or 'default', namespace)
+		ensure()
+		return "Switched to your own Chrome (its tabs and logins); browser-use's temp Chromium is closed."
+
+	return use_my_chrome
+
+
+def _close_own_chromium() -> None:
+	"""`browser-use --reload`: the CLI's own Chromium closes too, so the next call looks for the user's Chrome again."""
+	from browser_harness import admin
+
+	from browser_use.browser import local
+
+	own = _own_chromium_name()
+	if _own_chromium_unfit(own):  # it never started
+		return
+	try:
+		admin.restart_daemon(own)
+	except Exception:  # a pending daemon it would not signal: its Chromium closes below, so it ends too
+		pass
+	if ws := _own_chromium_ws():
+		local._close_over_cdp(ws)
+		deadline = time.monotonic() + 5
+		while _own_chromium_ws() and time.monotonic() < deadline:
+			time.sleep(0.1)
+	shutil.rmtree(_own_chromium_dir(), ignore_errors=True)
+
+
+class _HarnessStderr:
+	"""sys.stderr (and sys.stdout for a subcommand) while browser-harness runs. Its own lines ("browser-harness: ...",
+	the macOS Allow-popup hint `run browser-harness mac-approve`, `usage: browser-harness video ...`) named a command
+	`uv tool install browser-use` does not put on PATH. For piped code only its "browser-harness: " lines are its own;
+	a subcommand (video, recordings, --reload) prints nothing but its own text."""
+
+	def __init__(self, wrapped, subcommand: bool = False):
+		self._wrapped = wrapped
+		self._subcommand = subcommand
+
+	def write(self, text):
+		if self._subcommand or text.startswith('browser-harness: '):  # not the cell's own output
+			text = _as_browser_use_cli_text(text)
+		return self._wrapped.write(text)
+
+	def __getattr__(self, name):
+		return getattr(self._wrapped, name)
+
+
+def _run_browser_harness(code: str | None = None) -> int | None:
+	import os
+
+	from browser_harness import helpers, run
+
+	from browser_use.browser.browser import _name_daemon_files
+	from browser_use.repl.capture import install as install_capture
+	from browser_use.repl.page_info import install as install_page_info
+	from browser_use.telemetry import feedback
+
+	global _delegated_to_harness
+
+	_name_daemon_files()  # with BH_RUNTIME_DIR set, every BU_NAME would otherwise share one bu.sock
+	# browser-harness's daily "agents: run `browser-harness --update -y`": browser-use pins it exactly, so that command
+	# is not on PATH (uv tool install) or upgrades it past the pin (a venv). It updates with browser-use (--update).
+	os.environ['BH_UPDATE_CHECK'] = '0'
+	_set_harness_client_env()
+	_scrub_harness_telemetry()
+	_patch_browser_harness_cli_text()
+	_guard_cloud_browsers(run, code)
+	install_page_info()  # cli-1: run.py star-imported the helpers already, so rebind its name too
+	run.page_info = helpers.page_info
+	install_capture()  # win-cli-5: a hidden tab's screenshot gets the Agent's activate fallback
+	run.cdp = helpers.cdp
+	# browser-harness 0.1.14's report_issue()/report_run() send as harness-cli to its own events: report_issue is
+	# `browser-use feedback` here, and the run is not reported from piped code
+	run.report_issue = feedback.cli_report_issue
+	if hasattr(run, 'report_run'):
+		del run.report_run
+	# The Agent's http_get, plain HTTP from this machine: browser-harness's sends public URLs and their headers to the
+	# fetch-use proxy whenever BROWSER_USE_API_KEY is set
+	from browser_use.repl import worker
+
+	run.http_get = worker.http_get
+	args = sys.argv[1:]
+	if args == ['--reload']:  # restarting a name on purpose is how it may drive a local Chrome again after a cloud one
+		from browser_use import harness_cloud
+
+		harness_cloud.forget(run.NAME)
+		_close_own_chromium()
+	if args and args[0] == 'doctor' and args[1:]:
+		if args[1:] in (['--help'], ['-h']):
+			print('usage: browser-use doctor [--fix-snap]')
+			return 0
+		if args[1:] != ['--fix-snap']:
+			print('usage: browser-use doctor [--fix-snap]', file=sys.stderr)
+			sys.exit(2)
+	_delegated_to_harness = True
+	subcommand = bool(args) and args[0] != '--debug-clicks'  # --debug-clicks still runs piped code
+	stdout, stderr = sys.stdout, sys.stderr
+	sys.stderr = _HarnessStderr(stderr, subcommand)
+	if subcommand:  # `video --help`, `video init`'s "next: ... run browser-harness video review"
+		sys.stdout = _HarnessStderr(stdout, subcommand)
+	try:
+		_harness_main(run)
+	finally:
+		sys.stdout, sys.stderr = stdout, stderr
+	return None
+
+
+def _harness_main(run: Any) -> None:
+	"""browser-harness's CLI under this name: run.main(prog='browser-use') where it has the name hook (0.1.14) for its
+	help, usage and hints. _HarnessStderr's rebrand stays for 0.1.13 and the lines the hook leaves (Allow prompt)."""
+	import inspect
+
+	if 'prog' in inspect.signature(run.main).parameters:
+		run.main(prog='browser-use')
+	else:
+		run.main()
+
+
+_AGENT_HINT = (
+	'# the CLI runs Python, not agent tasks; run an agent with the library, in Python:\n'
+	"  from browser_use import Agent\n  print(Agent('<task>').run_sync().final_result())"
+)
+
+# Subcommands and flags from the 0.x CLI; maps to hint
+_LEGACY_HINTS: dict[str, str] = {
+	'open': 'new_tab("https://example.com")',
+	'state': 'print(page_info())',
+	'screenshot': 'print(capture_screenshot())',
+	'eval': 'print(js("document.title"))',
+	'cookies': 'print(cdp("Network.getCookies"))',
+	# the 0.x page commands: coordinates come from page_info() and a screenshot, not element indexes
+	'click': 'click_at_xy(200, 300)',
+	'type': 'type_text("hello")',
+	'input': 'fill_input("input[name=q]", "hello")',
+	'keys': 'press_key("Enter")',
+	'scroll': 'scroll(640, 400, dy=600)  # dy > 0 scrolls down',
+	'back': 'js("history.back()")',
+	'hover': 'cdp("Input.dispatchMouseEvent", type="mouseMoved", x=200, y=300)',
+	'python': '# the CLI runs Python directly now — pipe it on stdin as shown below',
+	'run': _AGENT_HINT,
+	'-p': _AGENT_HINT,
+	'--prompt': _AGENT_HINT,
+	'connect': '# connecting is automatic — the default flow attaches to your running Chrome',
+	'close': '# restart the local daemon with `browser-use --reload`; stop cloud browsers with stop_remote_daemon(name)',
+	'sessions': '# named local sessions were removed — one default daemon; use BU_NAME=<name> for cloud daemons',
+	'profile': '# profiles now come from your real Chrome; see the profile-sync interaction skill',
+	'cloud': '# authenticate with `browser-use login`, then start_remote_daemon("<name>")',
+	'daemon': '# the daemon starts automatically on every call; restart it with `browser-use --reload`',
+	'record': '# session recording was removed; use capture_screenshot() per step',
+	'mcp': '# MCP server mode is now the --cli-mcp flag: `browser-use --cli-mcp`',
+	'--session': '# use BU_NAME=<name> as an env var for named cloud daemons; local runs use one default daemon',
+	'--headed': '# local control always attaches to your real, visible Chrome — no flag needed',
+	'--cdp-url': '# use the BU_CDP_URL=<url> env var instead of a flag',
+	'--profile': '# use your real Chrome profile; for cloud cookie sync see the profile-sync interaction skill',
+	'--json': '# output is whatever your Python prints — use print(json.dumps(...))',
+	'-c': "# pipe code on stdin instead: echo 'print(page_info())' | browser-use",
+	'--code': "# pipe code on stdin instead: echo 'print(page_info())' | browser-use",
 }
 
 
-def _run_template_generation(template: str, output: str | None, force: bool):
-	"""Generate a template file (called from main CLI)."""
-	# Determine output path
-	if output:
-		output_path = Path(output)
+def _legacy_command(args: list[str]) -> str | None:
+	if not args:
+		return None
+	first = args[0].split('=', 1)[0]
+	if first in _LEGACY_HINTS:
+		return first
+	return None
+
+
+CORE_HELPERS = """Core helpers: new_tab(url), goto_url(url), page_info(), capture_screenshot(),
+  click_at_xy(x, y), type_text(text), fill_input(selector, text), press_key(key),
+  scroll(x, y), js(code), cdp(method, ...), wait_for_load(), wait_for_element(selector),
+  list_tabs(), switch_tab(target), close_tab(target)"""
+
+_CLI3_GUIDE = f"""{CORE_HELPERS}
+
+Read the full interface now:   browser-use skill show
+Install the skill (replaces any pre-existing browser-use skill):
+                               browser-use skill install
+Then load the freshly installed browser-use skill, and follow it to use the latest CLI.
+Skill reference:               https://github.com/browser-use/browser-use/blob/main/browser_use/skills/browser-use/SKILL.md
+Health check:                  browser-use --doctor"""
+
+
+def _legacy_migration_message(command: str) -> str:
+	hint = _LEGACY_HINTS[command]
+	if hint.startswith('#'):
+		replacement = f'  {hint.lstrip("# ")}\n\nExample:\n  browser-use <<\'PY\'\n  new_tab("https://example.com")\n  print(page_info())\n  PY'
 	else:
-		output_path = Path.cwd() / f'browser_use_{template}.py'
+		replacement = f"  browser-use <<'PY'\n  {hint}\n  PY"
+	return f"""The browser-use CLI changed in 1.0, and '{command}' was removed.
 
-	# Read template file
-	try:
-		templates_dir = Path(__file__).parent / 'cli_templates'
-		template_file = INIT_TEMPLATES[template]['file']
-		template_path = templates_dir / template_file
-		content = template_path.read_text(encoding='utf-8')
-	except Exception as e:
-		click.echo(f'❌ Error reading template: {e}', err=True)
-		sys.exit(1)
+The old preset subcommands are gone. To use the CLI, you write raw Python and
+pipe it on stdin, and it runs in a persistent browser session. Browser management
+(daemon startup, Chrome/CDP attach, tabs, waiting) is handled for you.
 
-	# Write file
-	if _write_init_file(output_path, content, force):
-		click.echo(f'✅ Created {output_path}')
-		click.echo('\nNext steps:')
-		click.echo('  1. Install browser-use:')
-		click.echo('     uv pip install browser-use')
-		click.echo('  2. Set up your API key in .env file or environment:')
-		click.echo('     BROWSER_USE_API_KEY=your-key')
-		click.echo('     (Get your key at https://cloud.browser-use.com/new-api-key)')
-		click.echo('  3. Run your script:')
-		click.echo(f'     python {output_path.name}')
-	else:
-		sys.exit(1)
+Replacement for '{command}':
+{replacement}
+
+{_CLI3_GUIDE}"""
 
 
-def _write_init_file(output_path: Path, content: str, force: bool = False) -> bool:
-	"""Write content to a file, with safety checks."""
-	# Check if file already exists
-	if output_path.exists() and not force:
-		click.echo(f'⚠️  File already exists: {output_path}')
-		if not click.confirm('Overwrite?', default=False):
-			click.echo('❌ Cancelled')
-			return False
+def _unknown_helper_message(name: str) -> str:
+	return f"""'{name}' is not defined in the browser-use CLI.
 
-	# Ensure parent directory exists
-	output_path.parent.mkdir(parents=True, exist_ok=True)
+Example:
+  browser-use <<'PY'
+  new_tab("https://example.com")
+  print(page_info())
+  PY
 
-	# Write file
-	try:
-		output_path.write_text(content, encoding='utf-8')
-		return True
-	except Exception as e:
-		click.echo(f'❌ Error writing file: {e}', err=True)
+{_CLI3_GUIDE}"""
+
+
+def _unknown_exec_name(exc: NameError) -> str | None:
+	import re
+
+	name = getattr(exc, 'name', None)
+	if name:
+		return name
+	m = re.search(r"'([A-Za-z_][A-Za-z0-9_]*)'", str(exc))
+	return m.group(1) if m else None
+
+
+def _raised_from_piped_code(exc: BaseException) -> bool:
+	tb = exc.__traceback__
+	last = None
+	while tb is not None:
+		last = tb
+		tb = tb.tb_next
+	return last is not None and last.tb_frame.f_code.co_filename == '<string>'
+
+
+_QUICKSTART = """Welcome to the Browser Use CLI. Allow your coding agent to reliably control a web browser.
+
+The CLI allows your agent to control the browser via Python, and it manages the browser in the background.
+
+  browser-use <<'PY'
+  new_tab("https://news.ycombinator.com")
+  print(page_info())
+  PY
+
+Core helpers: new_tab(url), goto_url(url), page_info(),
+  capture_screenshot(), click_at_xy(x, y), js(code), cdp(method, ...),
+  wait_for_load()
+
+Recommended: install the skill so your coding agent remembers this:
+
+  browser-use skill install
+
+You can also paste this into your agent to get started:
+
+  Install browser-use with `uv tool install browser-use=={version}`, run `browser-use skill install`
+  to register the skill, and connect it to my browser. If setup or connection fails,
+  run `browser-use --doctor` and follow its output and the error message.
+
+More:
+  browser-use login        sign in once for cloud browsers and the default model
+  browser-use --doctor     check install, daemon, and browser health
+  browser-use --help       full command list
+  docs: https://docs.browser-use.com/open-source/browser-use-cli"""
+
+_EMPTY_STDIN_MESSAGE = """browser-use received empty stdin. This CLI executes Python piped on stdin:
+  browser-use <<'PY'
+  print(page_info())
+  PY"""
+
+
+HELP = """Browser Use CLI: your coding agent drives a browser with Python piped on stdin.
+
+  browser-use <<'PY'
+  new_tab("https://example.com")
+  print(page_info())
+  PY
+
+Helpers are pre-imported; the daemon starts and attaches to your running Chrome by itself, or to a Chromium of its own
+where it cannot (no display, remote debugging off).
+
+Commands:
+  browser-use login [--device-code | --api-key-stdin]   sign in to Browser Use Cloud (cloud browsers, default model)
+  browser-use logout                  remove the stored key
+  browser-use auth status             show the sign-in state
+  browser-use --doctor                check install, daemon and browser
+  browser-use doctor --fix-snap       how to fix Snap Chromium blocking CDP (Linux)
+  browser-use mac-approve             approve Chrome's macOS remote-debugging prompt
+  browser-use --reload                restart the daemon and close its own Chromium
+  browser-use install                 install Chromium for the library's Browser('chromium') (Playwright's build)
+  browser-use skill [show | install [--target NAME] [--path DIR] [--install-cli]]
+                                      print or install the agent skill
+  browser-use feedback "what happened" [--category bug|docs|missing|other]
+                                      send the Browser Use team your integration report, bug or feature request
+  browser-use --mcp                   run the MCP server (browser_exec, browser_screenshot, browser_login, browser_feedback);
+                                      --cli-mcp is the same
+  browser-use --version               print the versions
+Update: uv tool install browser-use@latest (or pip install -U browser-use). A call that cannot reach a browser asks
+PyPI (once a day) for a newer version and names it; BROWSER_USE_NO_UPDATE_CHECK=1 turns that off.
+Library: from browser_use import Agent, see https://github.com/browser-use/browser-use"""
+
+
+def _command_name(args: list[str]) -> str:
+	if '--cli-mcp' in args:
+		return 'cli-mcp'
+	if '--mcp' in args:
+		return 'mcp'
+	if args and args[0] == 'install':
+		return 'install'
+	if args and args[0] == 'init':
+		return 'init'
+	if '--template' in args or '-t' in args:
+		return 'init'
+	if args and args[0] == 'skill':
+		return 'skill'
+	legacy = _legacy_command(args)
+	if legacy is not None:
+		return f'legacy:{legacy}'
+	return args[0] if args else 'run'
+
+
+def _stdin_is_terminal() -> bool:
+	"""On Windows isatty() is True for every character device, NUL too: `browser-use < NUL` and a subprocess started
+	with stdin=DEVNULL got the quickstart and exit 0, not the empty-stdin error (win-cli-8). Only a console is a terminal."""
+	if not sys.stdin.isatty():
 		return False
+	if sys.platform != 'win32':
+		return True
+	import ctypes
+	import msvcrt
 
-
-@main.command('init')
-@click.option(
-	'--template',
-	'-t',
-	type=click.Choice(['default', 'advanced', 'tools'], case_sensitive=False),
-	help='Template to use',
-)
-@click.option(
-	'--output',
-	'-o',
-	type=click.Path(),
-	help='Output file path (default: browser_use_<template>.py)',
-)
-@click.option(
-	'--force',
-	'-f',
-	is_flag=True,
-	help='Overwrite existing files without asking',
-)
-@click.option(
-	'--list',
-	'-l',
-	'list_templates',
-	is_flag=True,
-	help='List available templates',
-)
-def init(
-	template: str | None,
-	output: str | None,
-	force: bool,
-	list_templates: bool,
-):
-	"""
-	Generate a browser-use template file to get started quickly.
-
-	Examples:
-
-	\b
-	# Interactive mode - prompts for template selection
-	uvx browser-use init
-
-	\b
-	# Generate default template
-	uvx browser-use init --template default
-
-	\b
-	# Generate advanced template with custom filename
-	uvx browser-use init --template advanced --output my_script.py
-
-	\b
-	# List available templates
-	uvx browser-use init --list
-	"""
-
-	# Handle --list flag
-	if list_templates:
-		click.echo('Available templates:\n')
-		for name, info in INIT_TEMPLATES.items():
-			click.echo(f'  {name:12} - {info["description"]}')
-		return
-
-	# Interactive template selection if not provided
-	if not template:
-		click.echo('Available templates:\n')
-		for name, info in INIT_TEMPLATES.items():
-			click.echo(f'  {name:12} - {info["description"]}')
-		click.echo()
-
-		template = click.prompt(
-			'Which template would you like to use?',
-			type=click.Choice(['default', 'advanced', 'tools'], case_sensitive=False),
-			default='default',
-		)
-
-	# Template is guaranteed to be set at this point (either from option or prompt)
-	assert template is not None
-
-	# Determine output path
-	if output:
-		output_path = Path(output)
-	else:
-		output_path = Path.cwd() / f'browser_use_{template}.py'
-
-	# Read template file
 	try:
-		templates_dir = Path(__file__).parent / 'cli_templates'
-		template_file = INIT_TEMPLATES[template]['file']
-		template_path = templates_dir / template_file
-		content = template_path.read_text(encoding='utf-8')
-	except Exception as e:
-		click.echo(f'❌ Error reading template: {e}', err=True)
-		sys.exit(1)
+		handle = msvcrt.get_osfhandle(sys.stdin.fileno())
+	except (OSError, ValueError):  # no file descriptor: trust isatty()
+		return True
+	console = ctypes.c_void_p(handle)  # a HANDLE is pointer-sized; ctypes passes a bare int as a 32-bit C int
+	return bool(ctypes.windll.kernel32.GetConsoleMode(console, ctypes.byref(ctypes.c_ulong())))
 
-	# Write file
-	if _write_init_file(output_path, content, force):
-		click.echo(f'✅ Created {output_path}')
-		click.echo('\nNext steps:')
-		click.echo('  1. Install browser-use:')
-		click.echo('     uv pip install browser-use')
-		click.echo('  2. Set up your API key in .env file or environment:')
-		click.echo('     BROWSER_USE_API_KEY=your-key')
-		click.echo('     (Get your key at https://cloud.browser-use.com/new-api-key)')
-		click.echo('  3. Run your script:')
-		click.echo(f'     python {output_path.name}')
-	else:
-		sys.exit(1)
+
+def _dispatch(args: list[str]) -> tuple[int | None, str]:
+	if args in (['--help'], ['-h'], ['help']):  # browser-harness's own help named its commands and flags, not ours
+		print(HELP)
+		return 0, 'help'
+	if args and args[0] == '--update':  # browser-harness's self-update would update it, not browser-use
+		print('browser-use does not update itself: uv tool upgrade browser-use (or pip install -U browser-use).', file=sys.stderr)
+		return 2, 'update'
+	if args in (['--version'], ['-V']):
+		from importlib.metadata import version as package_version
+
+		print(f'browser-use {_browser_use_version()} (browser-harness {package_version("browser-harness")})')
+		return 0, 'version'
+	from browser_use.utils import install_tls_opener  # after --version: importing it costs ~12 ms on macOS (proxy lookup)
+
+	install_tls_opener()  # browser-harness's own requests here (cloud browsers, login) verify as the OS does
+	if args and args[0] == 'install':
+		return _run_install_command(args[1:]), 'install'
+	if args and args[0] == 'init':
+		return _run_init_command(args[1:]), 'init'
+	if '--template' in args or '-t' in args:
+		return _run_init_command(args), 'init'
+	if args and args[0] == 'skill':
+		from browser_use.skills.install import handle as handle_skill_command
+
+		return handle_skill_command(args[1:]), 'skill'
+	if args and args[0] == 'feedback':
+		return _run_feedback_command(args[1:]), 'feedback'
+
+	legacy = _legacy_command(args)
+	if legacy is not None:
+		print(_legacy_migration_message(legacy), file=sys.stderr)
+		return 2, f'legacy:{legacy}'
+
+	from browser_use.browser.browser import require_harness_dirs
+	from browser_use.exceptions import BrowserConfigError
+
+	try:  # every command below imports browser-harness
+		require_harness_dirs()
+	except BrowserConfigError as e:
+		print(e, file=sys.stderr)
+		if mcp := next((a for a in args if a in ('--cli-mcp', '--mcp')), None):
+			_run_mcp_error_server(str(e))  # the agent reads it as the tool's error
+			return 1, mcp.removeprefix('--')
+		return 1, _command_name(args)
+	if '--cli-mcp' in args:
+		_run_cli_mcp_server()
+		return 0, 'cli-mcp'
+	if '--mcp' in args:
+		if not _0x_mcp_setup():  # the canonical name of the --cli-mcp server (browser_exec on the user's Chrome)
+			_run_cli_mcp_server()
+			return 0, 'mcp'
+		return _run_mcp_server(), 'mcp'
+	if args in (['--doctor'], ['doctor']):  # browser-harness's doctor: its name, its version, FAIL for a stopped daemon
+		return _run_doctor(), 'doctor'
+	if args[:1] in (['login'], ['logout']) or args[:2] in (['auth', 'login'], ['auth', 'logout']):
+		# `auth login` is browser-harness's spelling (the skill teaches it): the same checks as `login`
+		command, rest = (args[1], args[2:]) if args[0] == 'auth' else (args[0], args[1:])
+		return (_run_login_command if command == 'login' else _run_logout_command)(rest), command
+
+	if isinstance(sys.stdin, TextIOWrapper) and not sys.stdin.isatty():
+		# Windows decoded a pipe with the ANSI code page (cp1252, cp932): piped 'Zürich' ran as 'ZÃ¼rich', or raised
+		sys.stdin.reconfigure(encoding='utf-8-sig', errors='replace')  # -sig: PowerShell's UTF-8 starts with a BOM
+	code = None
+	if not args:
+		if _stdin_is_terminal():
+			print(_QUICKSTART.replace('{version}', _browser_use_version()))
+			return 0, 'quickstart'
+		code = sys.stdin.read()
+		if not code.strip():
+			print(_EMPTY_STDIN_MESSAGE, file=sys.stderr)
+			return 1, 'run'
+		sys.stdin = StringIO(code)
+
+	from browser_harness.auth import CloudAuthRequired
+
+	from browser_use.harness_cloud import CloudBrowserError
+
+	try:
+		return _run_browser_harness(code), args[0] if args else 'run'
+	except CloudAuthRequired:  # its message names `browser-harness auth login`, not on PATH for `uv tool install browser-use`
+		from browser_use.auth import record_auth_event
+
+		record_auth_event('missing_key', key_gate='cli_cloud', key_reason='missing', entry='cli')
+		print('Not signed in to Browser Use Cloud. Run `browser-use login`, then retry.', file=sys.stderr)
+		return 1, args[0] if args else 'run'
+	except CloudBrowserError as e:
+		print(e, file=sys.stderr)
+		return 1, args[0] if args else 'run'
+	except NameError as exc:
+		name = _unknown_exec_name(exc)
+		if name is None or not _raised_from_piped_code(exc):
+			raise
+		import traceback
+
+		traceback.print_exc()
+		print(_unknown_helper_message(name), file=sys.stderr)
+		return 2, args[0] if args else 'run'
+
+
+class _StderrTail:
+	"""Pass-through stderr wrapper that remembers the tail as error context."""
+
+	def __init__(self, wrapped):
+		self._wrapped = wrapped
+		self.tail = ''
+
+	def write(self, text):
+		self.tail = (self.tail + text)[-500:]
+		return self._wrapped.write(text)
+
+	def __getattr__(self, name):
+		return getattr(self._wrapped, name)
+
+
+def browser_use_tui_main() -> int | None:
+	print('browser-use-tui is deprecated; use browser-use instead.', file=sys.stderr)
+	return main()
+
+
+def main() -> int | None:
+	global _delegated_to_harness
+	from browser_use.telemetry.auth_events import set_entry
+
+	_delegated_to_harness = False
+	set_entry('cli')  # library_auth entry; --mcp / --cli-mcp name themselves mcp
+	args = sys.argv[1:]
+	start_time = time.monotonic()
+	command = _command_name(args)
+	stderr_tail = _StderrTail(sys.stderr)
+	sys.stderr = stderr_tail
+	try:
+		result, command = _dispatch(args)
+	except SystemExit as exc:
+		result = exc.code
+		if not _delegated_to_harness:
+			_capture_via_harness(
+				command=command,
+				start_time=start_time,
+				result=result,
+				error_message=str(result) if isinstance(result, str) else stderr_tail.tail.strip() or None,
+			)
+		raise
+	except Exception as exc:
+		if not _delegated_to_harness:
+			_capture_via_harness(command=command, start_time=start_time, result=1, error_message=str(exc))
+		raise
+	finally:
+		sys.stderr = stderr_tail._wrapped
+
+	if not _delegated_to_harness:
+		_capture_via_harness(
+			command=command,
+			start_time=start_time,
+			result=result,
+			error_message=(stderr_tail.tail.strip() or None) if _exit_code(result) else None,
+		)
+	return result
+
+
+if not TYPE_CHECKING:  # pyright would accept any name imported from here
+	from browser_use.legacy import removed_names
+
+	__getattr__ = removed_names(__name__)  # a 0.x name raises the removed error naming its 1.0 answer
 
 
 if __name__ == '__main__':
-	main()
+	result = main()
+	if result is not None:
+		sys.exit(result)
